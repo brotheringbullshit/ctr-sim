@@ -173,6 +173,11 @@ const TITLES_MAP: Record<SupportedLanguage, Record<AppletId, TitleI18n>> = {
       fullName: 'Nintendo 3DS Camera & AR',
       description: 'Stereoscopic camera simulation with depth split slider and AR target overlays.',
     },
+    'homebrew-launcher': {
+      shortName: 'Homebrew & SDK',
+      fullName: 'CTR-SIM Homebrew & DevKit SDK',
+      description: 'Write, compile (.3dsx), install, and play custom dual-screen 3D titles using the libctr API.',
+    },
   },
 
   es: {
@@ -220,6 +225,11 @@ const TITLES_MAP: Record<SupportedLanguage, Record<AppletId, TitleI18n>> = {
       shortName: 'Cámara 3DS',
       fullName: 'Cámara de Nintendo 3DS',
       description: 'Simulador de cámara estereoscópica con efecto 3D y visor RA.',
+    },
+    'homebrew-launcher': {
+      shortName: 'Homebrew y SDK',
+      fullName: 'CTR-SIM Homebrew y DevKit SDK',
+      description: 'Programa, compila (.3dsx) e instala juegos 3D personalizados con la API libctr.',
     },
   },
 
@@ -269,6 +279,11 @@ const TITLES_MAP: Record<SupportedLanguage, Record<AppletId, TitleI18n>> = {
       fullName: 'Appareil photo Nintendo 3DS',
       description: 'Expérience photographique stéréoscopique 3D avec superposition de cibles RA.',
     },
+    'homebrew-launcher': {
+      shortName: 'Homebrew & SDK',
+      fullName: 'CTR-SIM Homebrew & DevKit SDK',
+      description: 'Créez, compilez (.3dsx) et installez vos jeux 3D avec l’API libctr.',
+    },
   },
 
   de: {
@@ -316,6 +331,11 @@ const TITLES_MAP: Record<SupportedLanguage, Record<AppletId, TitleI18n>> = {
       shortName: '3DS Kamera',
       fullName: 'Nintendo 3DS Kamera',
       description: 'Stereoskopische 3D-Kamera mit Tiefenregler und AR-Karten-Zielmarkierung.',
+    },
+    'homebrew-launcher': {
+      shortName: 'Homebrew & SDK',
+      fullName: 'CTR-SIM Homebrew & DevKit SDK',
+      description: 'Eigene 3DSX-Spiele mit der libctr-API entwickeln, kompilieren und installieren.',
     },
   },
 
@@ -365,6 +385,11 @@ const TITLES_MAP: Record<SupportedLanguage, Record<AppletId, TitleI18n>> = {
       fullName: 'Fotocamera Nintendo 3DS',
       description: 'Simulazione di fotocamera 3D stereoscopica con regolatore di parallasse.',
     },
+    'homebrew-launcher': {
+      shortName: 'Homebrew & SDK',
+      fullName: 'CTR-SIM Homebrew & DevKit SDK',
+      description: 'Crea, compila (.3dsx) e installa giochi 3D personalizzati con le API libctr.',
+    },
   },
 
   ja: {
@@ -413,6 +438,11 @@ const TITLES_MAP: Record<SupportedLanguage, Record<AppletId, TitleI18n>> = {
       fullName: 'ニンテンドー3DSカメラ',
       description: '立体視3DカメラシミュレーションとARターゲットカード表示。',
     },
+    'homebrew-launcher': {
+      shortName: 'Homebrew & SDK',
+      fullName: 'CTR-SIM Homebrew & DevKit SDK',
+      description: 'libctr APIで自作ゲーム(.3dsx)を開発・コンパイル・インストールして遊べます。',
+    },
   },
 
   pt: {
@@ -460,6 +490,11 @@ const TITLES_MAP: Record<SupportedLanguage, Record<AppletId, TitleI18n>> = {
       shortName: 'Câmara 3DS',
       fullName: 'Câmara Nintendo 3DS',
       description: 'Simulador fotográfico 3D estereoscópico com sobreposição de alvos RA.',
+    },
+    'homebrew-launcher': {
+      shortName: 'Homebrew & SDK',
+      fullName: 'CTR-SIM Homebrew & DevKit SDK',
+      description: 'Desenvolva, compile (.3dsx) e instale jogos 3D próprios com a API libctr.',
     },
   },
 };

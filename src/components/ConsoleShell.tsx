@@ -13,6 +13,8 @@ interface ConsoleShellProps {
   onChangeDepth3D: (val: number) => void;
   onPressDirection: (dir: 'up' | 'down' | 'left' | 'right') => void;
   onPressButton: (btn: 'A' | 'B' | 'X' | 'Y' | 'SELECT' | 'START' | 'HOME' | 'POWER') => void;
+  onHoldDirection?: (dir: 'up' | 'down' | 'left' | 'right', pressed: boolean) => void;
+  onHoldButton?: (btn: 'A' | 'B' | 'X' | 'Y' | 'L' | 'R' | 'SELECT' | 'START', pressed: boolean) => void;
 }
 
 export const ConsoleShell: React.FC<ConsoleShellProps> = ({
@@ -27,9 +29,25 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
   onChangeDepth3D,
   onPressDirection,
   onPressButton,
+  onHoldDirection,
+  onHoldButton,
 }) => {
   // Brightness filter: 1 -> 0.58, 5 -> 1.0
   const lcdBrightness = poweredOn ? 0.52 + brightness * 0.096 : 0.1;
+
+  const holdDirProps = (dir: 'up' | 'down' | 'left' | 'right') => ({
+    onPointerDown: () => onHoldDirection?.(dir, true),
+    onPointerUp: () => onHoldDirection?.(dir, false),
+    onPointerLeave: () => onHoldDirection?.(dir, false),
+    onPointerCancel: () => onHoldDirection?.(dir, false),
+  });
+
+  const holdBtnProps = (btn: 'A' | 'B' | 'X' | 'Y' | 'L' | 'R' | 'SELECT' | 'START') => ({
+    onPointerDown: () => onHoldButton?.(btn, true),
+    onPointerUp: () => onHoldButton?.(btn, false),
+    onPointerLeave: () => onHoldButton?.(btn, false),
+    onPointerCancel: () => onHoldButton?.(btn, false),
+  });
 
   return (
     <div className="flex flex-col items-center select-none w-full max-w-[680px] mx-auto">
@@ -83,8 +101,15 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
       </div>
 
       {/* ==================== HINGE & HARDWARE LEDS ==================== */}
-      <div className="w-[95%] h-6 bg-gradient-to-b from-slate-700 via-slate-800 to-slate-900 rounded-full -my-1.5 z-10 border border-slate-600/70 shadow-md flex items-center justify-between px-6">
-        <div className="flex items-center gap-3 text-[9px] font-mono text-slate-300">
+      <div className="w-[95%] h-6 bg-gradient-to-b from-slate-700 via-slate-800 to-slate-900 rounded-full -my-1.5 z-10 border border-slate-600/70 shadow-md flex items-center justify-between px-4 sm:px-6">
+        <div className="flex items-center gap-2 sm:gap-3 text-[9px] font-mono text-slate-300">
+          <button
+            {...holdBtnProps('L')}
+            aria-label="L Shoulder"
+            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-600 active:scale-95 border border-slate-600 text-[9px] font-bold text-slate-200 cursor-pointer"
+          >
+            L
+          </button>
           <span className="inline-flex items-center gap-1.5">
             <span
               className={`w-2 h-2 rounded-full transition-colors ${
@@ -107,13 +132,22 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
           CTR-SIM XL
         </div>
 
-        <div className="flex items-center gap-1.5 text-[9px] font-mono text-slate-300">
-          <span
-            className={`w-2 h-2 rounded-full transition-colors ${
-              nandBusy ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-slate-600'
-            }`}
-          />
-          <span>NAND I/O</span>
+        <div className="flex items-center gap-2 sm:gap-3 text-[9px] font-mono text-slate-300">
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className={`w-2 h-2 rounded-full transition-colors ${
+                nandBusy ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-slate-600'
+              }`}
+            />
+            <span>NAND I/O</span>
+          </span>
+          <button
+            {...holdBtnProps('R')}
+            aria-label="R Shoulder"
+            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-600 active:scale-95 border border-slate-600 text-[9px] font-bold text-slate-200 cursor-pointer"
+          >
+            R
+          </button>
         </div>
       </div>
 
@@ -127,21 +161,25 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
               <div className="w-11 h-11 sm:w-13 sm:h-13 rounded-full bg-gradient-to-b from-slate-600 to-slate-700 border border-slate-500 shadow-md relative flex items-center justify-center">
                 <button
                   onClick={() => onPressDirection('up')}
+                  {...holdDirProps('up')}
                   aria-label="Circle Pad Up"
                   className="absolute top-0.5 inset-x-3 h-3.5 cursor-pointer opacity-0"
                 />
                 <button
                   onClick={() => onPressDirection('down')}
+                  {...holdDirProps('down')}
                   aria-label="Circle Pad Down"
                   className="absolute bottom-0.5 inset-x-3 h-3.5 cursor-pointer opacity-0"
                 />
                 <button
                   onClick={() => onPressDirection('left')}
+                  {...holdDirProps('left')}
                   aria-label="Circle Pad Left"
                   className="absolute left-0.5 inset-y-3 w-3.5 cursor-pointer opacity-0"
                 />
                 <button
                   onClick={() => onPressDirection('right')}
+                  {...holdDirProps('right')}
                   aria-label="Circle Pad Right"
                   className="absolute right-0.5 inset-y-3 w-3.5 cursor-pointer opacity-0"
                 />
@@ -154,6 +192,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
               <div />
               <button
                 onClick={() => onPressDirection('up')}
+                {...holdDirProps('up')}
                 aria-label="D-Pad Up"
                 className="bg-slate-700 hover:bg-slate-600 active:bg-slate-500 rounded-t border border-slate-600 text-[9px] text-slate-300 flex items-center justify-center cursor-pointer"
               >
@@ -162,6 +201,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
               <div />
               <button
                 onClick={() => onPressDirection('left')}
+                {...holdDirProps('left')}
                 aria-label="D-Pad Left"
                 className="bg-slate-700 hover:bg-slate-600 active:bg-slate-500 rounded-l border border-slate-600 text-[9px] text-slate-300 flex items-center justify-center cursor-pointer"
               >
@@ -170,6 +210,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
               <div className="bg-slate-700 border border-slate-600/50" />
               <button
                 onClick={() => onPressDirection('right')}
+                {...holdDirProps('right')}
                 aria-label="D-Pad Right"
                 className="bg-slate-700 hover:bg-slate-600 active:bg-slate-500 rounded-r border border-slate-600 text-[9px] text-slate-300 flex items-center justify-center cursor-pointer"
               >
@@ -178,6 +219,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
               <div />
               <button
                 onClick={() => onPressDirection('down')}
+                {...holdDirProps('down')}
                 aria-label="D-Pad Down"
                 className="bg-slate-700 hover:bg-slate-600 active:bg-slate-500 rounded-b border border-slate-600 text-[9px] text-slate-300 flex items-center justify-center cursor-pointer"
               >
@@ -205,6 +247,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
               <div />
               <button
                 onClick={() => onPressButton('X')}
+                {...holdBtnProps('X')}
                 className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-slate-700 hover:bg-slate-600 active:scale-95 border border-slate-500 text-[10px] font-bold text-sky-300 shadow cursor-pointer"
               >
                 X
@@ -212,6 +255,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
               <div />
               <button
                 onClick={() => onPressButton('Y')}
+                {...holdBtnProps('Y')}
                 className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-slate-700 hover:bg-slate-600 active:scale-95 border border-slate-500 text-[10px] font-bold text-emerald-300 shadow cursor-pointer"
               >
                 Y
@@ -219,6 +263,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
               <div />
               <button
                 onClick={() => onPressButton('A')}
+                {...holdBtnProps('A')}
                 className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-slate-700 hover:bg-slate-600 active:scale-95 border border-slate-500 text-[10px] font-bold text-rose-300 shadow cursor-pointer"
               >
                 A
@@ -226,6 +271,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
               <div />
               <button
                 onClick={() => onPressButton('B')}
+                {...holdBtnProps('B')}
                 className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-slate-700 hover:bg-slate-600 active:scale-95 border border-slate-500 text-[10px] font-bold text-amber-300 shadow cursor-pointer"
               >
                 B
@@ -248,6 +294,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
         <div className="flex items-center justify-center gap-4 mt-3.5">
           <button
             onClick={() => onPressButton('SELECT')}
+            {...holdBtnProps('SELECT')}
             className={`px-4 py-1 rounded-full border text-[10px] font-mono font-semibold cursor-pointer transition-all ${
               heldBootKey === 'SELECT'
                 ? 'bg-slate-900 border-sky-400 text-sky-300 translate-y-[1px]'
@@ -268,6 +315,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
 
           <button
             onClick={() => onPressButton('START')}
+            {...holdBtnProps('START')}
             className={`px-4 py-1 rounded-full border text-[10px] font-mono font-semibold cursor-pointer transition-all ${
               heldBootKey === 'START'
                 ? 'bg-slate-900 border-sky-400 text-sky-300 translate-y-[1px]'

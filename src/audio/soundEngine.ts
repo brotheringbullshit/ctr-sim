@@ -66,6 +66,12 @@ const APP_BANNER_JINGLES: Record<Exclude<AppletId, 'health-safety'>, JingleNote[
     { freq: 659.25, delayMs: 190, durationSec: 0.14, type: 'triangle', gain: 0.22 },
     { freq: 880.0, delayMs: 295, durationSec: 0.42, type: 'triangle', gain: 0.25 },
   ],
+  'homebrew-launcher': [
+    { freq: 523.25, delayMs: 0, durationSec: 0.09, type: 'square', gain: 0.11 },
+    { freq: 659.25, delayMs: 75, durationSec: 0.09, type: 'square', gain: 0.11 },
+    { freq: 783.99, delayMs: 150, durationSec: 0.1, type: 'triangle', gain: 0.19 },
+    { freq: 1046.5, delayMs: 230, durationSec: 0.34, type: 'triangle', gain: 0.22 },
+  ],
 };
 
 class SoundEngine {
@@ -370,7 +376,7 @@ class SoundEngine {
   }
 
   // Every application on the HOME Menu has its own distinct banner jingle
-  playBannerJingle(appletId: AppletId): void {
+  playBannerJingle(appletId: AppletId | 'homebrew-custom'): void {
     this.pendingStartup = false;
     this.setBlocked(false);
     this.stopBannerJingle();
@@ -381,7 +387,10 @@ class SoundEngine {
       return;
     }
 
-    const notes = APP_BANNER_JINGLES[appletId];
+    const notes =
+      appletId === 'homebrew-custom'
+        ? APP_BANNER_JINGLES['homebrew-launcher']
+        : APP_BANNER_JINGLES[appletId];
     if (!notes) return;
 
     notes.forEach((n) => {

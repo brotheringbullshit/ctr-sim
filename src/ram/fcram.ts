@@ -11,6 +11,14 @@ import {
   TitleTicket,
   UserSaveData,
 } from '../nand/types';
+import { CtrSpriteAsset } from '../nand/ncch';
+
+export interface BootSplashAsset {
+  logo: CtrSpriteAsset;
+  headline: string;
+  subline: string;
+  accentColor: string;
+}
 
 export const FCRAM_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MB FCRAM (CTR hardware)
 export const WRAM_TOTAL_BYTES = 1024 * 1024; // 1 MB ARM9 Internal WRAM
@@ -33,7 +41,7 @@ export interface RamSnapshot {
   wramUsedBytes: number;
   boot9Locked: boolean;
   otpLocked: boolean;
-  activeProcess: AppletId | 'home_menu' | 'kernel';
+  activeProcess: string;
   cacheHits: number;
   cacheWrites: number;
   allocations: RamAllocation[];
@@ -47,6 +55,7 @@ const APPLET_HEAP_BYTES: Record<AppletId, number> = {
   'sound-studio': 14 * 1024 * 1024,
   'mii-maker': 18 * 1024 * 1024,
   'camera-ar': 22 * 1024 * 1024,
+  'homebrew-launcher': 26 * 1024 * 1024,
   cartridge: 30 * 1024 * 1024,
   browser: 36 * 1024 * 1024,
 };
@@ -86,7 +95,8 @@ class SimulatedRamController {
   private titlesCache: SystemTitleEntry[] | null = null;
   private ctrNandCache: CtrNandArchiveData | null = null;
   private userDataCache: UserSaveData | null = null;
-  private activeApplet: AppletId | null = null;
+  private bootSplashAsset: BootSplashAsset | null = null;
+  private activeApplet: string | null = null;
 
   // Per-applet volatile RAM scratchpads (cleared when freed or powered off)
   private cartridgeState: CartridgeRuntimeState | null = null;
@@ -120,6 +130,7 @@ class SimulatedRamController {
     this.titlesCache = null;
     this.ctrNandCache = null;
     this.userDataCache = null;
+    this.bootSplashAsset = null;
     this.activeApplet = null;
     this.cartridgeState = null;
     this.gameNotesDraft = [];
@@ -330,9 +341,51 @@ class SimulatedRamController {
   }
 
   /**
+   * Allocates APPMEM process heap for an installed or test-run .3dsx homebrew title.
+   */
+  allocateHomebrewProcess(titleId: string, label: string, heapBytes = 16 * 1024 * 1024): void {
+    const procKey = `hb:${titleId}`;
+    if (this.activeApplet && this.activeApplet !== procKey) {
+      this.freeApplet(this.activeApplet);
+    }
+    this.activeApplet = procKey;
+    this.allocations.set(`app_${procKey}`, {
+      id: `app_${procKey}`,
+      label: `3DSX APPMEM: ${label}`,
+      region: 'APPMEM',
+      addressHex: '0x22000000',
+      bytes: heapBytes,
+      allocatedAt: Date.now(),
+    });
+    this.notify();
+  }
+
+  allocateHomebrewHeap(key: string, label: string, bytes: number): boolean {
+    const clamped = Math.max(4096, Math.min(32 * 1024 * 1024, Math.round(bytes)));
+    const snap = this.getSnapshot();
+    if (snap.freeFcramBytes < clamped) return false;
+    this.allocations.set(`svc_${key}`, {
+      id: `svc_${key}`,
+      label: `svcHeap: ${label}`,
+      region: 'APPMEM',
+      addressHex: '0x24000000',
+      bytes: clamped,
+      allocatedAt: Date.now(),
+    });
+    this.notify();
+    return true;
+  }
+
+  freeHomebrewHeap(key: string): void {
+    if (this.allocations.delete(`svc_${key}`)) {
+      this.notify();
+    }
+  }
+
+  /**
    * Frees APPMEM process heap and volatile applet scratchpad when returning to HOME Menu.
    */
-  freeApplet(appletId: AppletId): void {
+  freeApplet(appletId: string): void {
     this.allocations.delete(`app_${appletId}`);
     if (this.activeApplet === appletId) {
       this.activeApplet = null;
@@ -398,6 +451,15 @@ class SimulatedRamController {
 
   setGameNotesDraft(strokes: GameNoteRecord['strokes']): void {
     this.gameNotesDraft = strokes;
+  }
+
+  setBootSplashAsset(asset: BootSplashAsset | null): void {
+    this.bootSplashAsset = asset;
+    this.notify();
+  }
+
+  getBootSplashAsset(): BootSplashAsset | null {
+    return this.bootSplashAsset;
   }
 
   getSnapshot(): RamSnapshot {

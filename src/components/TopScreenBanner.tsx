@@ -17,18 +17,20 @@ import {
 import { soundEngine } from '../audio/soundEngine';
 import { Banner3DViewport } from './Banner3DViewport';
 import { BannerSceneKind } from './banner3d/bannerModels';
+import { SmdhMetadata } from '../sdk/abi3dsx';
 
 interface TopScreenBannerProps {
   config: SystemConfig;
   selectedItem: HomeSlotItem | null;
   openFolder: HomeFolder | null;
   titlesByApplet: Record<string, SystemTitleEntry>;
+  homebrewMetaByTid?: Record<string, SmdhMetadata>;
   folders: Record<string, HomeFolder>;
   cartridgeInserted: boolean;
   cartridgeTicketValid?: boolean;
   cartridgeUpdateVersion?: string | null;
   depth3D: number; // 0 to 1
-  suspendedApplet: AppletId | null;
+  suspendedApplet: string | null;
 }
 
 export const TopScreenBanner: React.FC<TopScreenBannerProps> = ({
@@ -36,6 +38,7 @@ export const TopScreenBanner: React.FC<TopScreenBannerProps> = ({
   selectedItem,
   openFolder,
   titlesByApplet,
+  homebrewMetaByTid = {},
   folders,
   cartridgeInserted,
   cartridgeTicketValid = true,
@@ -65,6 +68,7 @@ export const TopScreenBanner: React.FC<TopScreenBannerProps> = ({
   let bannerKind: BannerSceneKind = 'empty-slot';
   let folderColor: string | undefined;
   let folderBadgeChar: string | undefined;
+  let accentColor: string | undefined;
   let captionLabel: string | null = null;
 
   if (selectedItem?.type === 'folder') {
@@ -75,6 +79,11 @@ export const TopScreenBanner: React.FC<TopScreenBannerProps> = ({
       folderBadgeChar = folder.badgeChar;
       captionLabel = folder.name;
     }
+  } else if (selectedItem?.type === 'homebrew') {
+    const meta = homebrewMetaByTid[selectedItem.titleId];
+    bannerKind = 'homebrew-custom';
+    accentColor = meta?.accentColor ?? '#0ea5e9';
+    captionLabel = meta?.longTitle ?? `Homebrew (${selectedItem.titleId})`;
   } else if (selectedItem?.type === 'app') {
     const appletId = selectedItem.appletId;
     if (appletId === 'cartridge' && !cartridgeInserted) {
@@ -160,6 +169,7 @@ export const TopScreenBanner: React.FC<TopScreenBannerProps> = ({
             kind={bannerKind}
             folderColor={folderColor}
             folderBadgeChar={folderBadgeChar}
+            accentColor={accentColor}
             depth3D={depth3D}
           />
         </div>

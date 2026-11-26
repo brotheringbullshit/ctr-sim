@@ -43,9 +43,15 @@ An interactive dual-screen Nintendo 3DS XL ("CTR") hardware and Horizon OS simul
 - **Preloaded Web Audio DSP Sound Engine (`src/audio/soundEngine.ts`)**:
   - Preloads the startup chime into decoded PCM audio buffers during boot alongside synthesized UI feedback and per-application HOME Menu banner jingles.
 
+- **Built-in Homebrew & SDK Runtime (`src/sdk/`, `src/components/applets/HomebrewLauncherApplet.tsx`)**:
+  - **`.3dsx` + `SMDH` Executable ABI (`src/sdk/abi3dsx.ts`)**: Real 44-byte `3DSX` binary header (`0x00` `"3DSX"`, `codeSize`, `bssSize`, `smdhOffset`, `codeCrc32`), embedded 512-byte `SMDH` metadata block (`"SMDH"` magic, short/long title, publisher, Title ID, accent color), and CRC32 verification.
+  - **`libctr` Game API (`src/sdk/libctr.ts`)**: Dual native canvases (`GFX_TOP` `400×240`, `GFX_BOTTOM` `320×240`) with stereoscopic `3D` parallax (`osGet3DSliderState()`, `zDepth`), `c2d` drawing primitives + raw `gfxGetContext(screen)`, live 60fps `HID:USER` bitmask polling (`hidScanInput()`, `hidKeysHeld()`, `hidKeysDown()`, `hidKeysUp()`, `hidTouchRead()`), Web Audio `ndspPlayTone` / `ndspPlaySFX`, `svcAllocHeap` backed by FCRAM, and `fsSaveWrite` / `fsSaveRead` persisted directly inside CTRNAND FAT16 (`/data/<ID0>/savedata/<TID>.json`).
+  - **DevKit IDE & HOME Menu Integration**: Write or load `.js`/`.3dsx` games inside **Homebrew & SDK**, test-run instantly, export `.3dsx` binaries, or **Install to HOME** (writes `/title/00040000/<TID_Low>/content/code.3dsx`, NCCH `.app`, `.tmd`, `title.db`, and a `LocalHomebrew` `.tik` ticket in `ticket.db` so installed games boot directly from the HOME Menu!). Also exposed on `window.CTR_SDK`.
+
 ## Built-in Applets & Controls
 
 - **System Settings**: Owner profile, 7-language selector, 5 HOME themes, region (`USA`/`EUR`/`JPN`), Wi-Fi & Audio toggles, live FCRAM telemetry, **Titles** inspector (Title IDs, `.tmd`/`.app` NCCH, `.tik` Ticket revoke/install, staged `import.db` finalization), **NAND FS** directory/CID/partition browser, and NAND reflash.
+- **Homebrew & SDK (`00040000000F1000`)**: Launch starter `.3dsx` games (*Voxel Tunnel 3D*, *Touch Breakout*, *Hello ABI Test*), edit and compile code in the DevKit IDE, export/import `.3dsx` binaries, and install custom titles to the HOME Menu.
 - **Starburst Pilot 3D (Cartridge)**: Playable arcade shooter running out of simulated `APPMEM` with persistent high scores.
 - **Game Notes**: Stylus/pointer sketchpad preserving unsaved drafts in FCRAM and saving sketches to CTRNAND `/data/<ID0>/`.
 - **Sound Studio**: 8-step chiptune synthesizer with persistent patterns.
@@ -53,10 +59,13 @@ An interactive dual-screen Nintendo 3DS XL ("CTR") hardware and Horizon OS simul
 - **Activity Log**: Tracks applet launches, playtime, Play Coins, and pedometer steps.
 - **Health & Safety / Camera AR / Internet Browser**: System information and stereoscopic 3D alignment demos.
 
-### Keyboard Shortcuts
-- **Arrow Keys**: D-Pad / Circle Pad navigation (and ship movement in Starburst Pilot)
-- **Enter** / **Space** (in game): **A** button
-- **Escape** / **Backspace**: **B** button
+### Keyboard Shortcuts & `HID_KEYS` Mapping
+- **Arrow Keys** / **WASD**: D-Pad (`KEY_DUP`, `KEY_DDOWN`, `KEY_DLEFT`, `KEY_DRIGHT`)
+- **Enter** / **Z** / **Space**: **A** (`KEY_A = 1 << 0`)
+- **Escape** / **Backspace** / **X**: **B** (`KEY_B = 1 << 1`)
+- **C** / **I**: **X** (`KEY_X = 1 << 10`) · **V** / **K**: **Y** (`KEY_Y = 1 << 11`)
+- **Q** / **E**: **L** (`KEY_L = 1 << 9`) / **R** (`KEY_R = 1 << 8`)
+- **Shift** / **P**: **SELECT** (`1 << 2`) / **START** (`1 << 3`)
 - **H**: **HOME** button
 
 ## Development

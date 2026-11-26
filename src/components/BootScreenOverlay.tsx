@@ -16,6 +16,8 @@ import {
   PartitionKeyOverrideMap,
 } from '../nand/crypto';
 import { soundEngine } from '../audio/soundEngine';
+import { BootSplashAsset, fcram } from '../ram/fcram';
+import { CtrSpritePreview } from './CtrSpritePreview';
 
 export interface PanicInfo {
   stage: 'BOOTROM' | 'STAGE1' | 'STAGE2';
@@ -90,12 +92,19 @@ export const BootScreenOverlay: React.FC<BootScreenProps> = ({
   onReboot,
 }) => {
   const [, setTick] = useState(0);
+  const [bootSplash, setBootSplash] = useState<BootSplashAsset | null>(() => fcram.getBootSplashAsset());
+
   React.useEffect(() => {
     const fn = () => setTick((t) => t + 1);
     firmBackupListeners.add(fn);
     return () => {
       firmBackupListeners.delete(fn);
     };
+  }, []);
+
+  React.useEffect(() => {
+    setBootSplash(fcram.getBootSplashAsset());
+    return fcram.subscribe(() => setBootSplash(fcram.getBootSplashAsset()));
   }, []);
 
   const { configTab, busyOp, statusMsg, stagedKeys } = sharedFirmBackupUi;
@@ -266,6 +275,20 @@ export const BootScreenOverlay: React.FC<BootScreenProps> = ({
       updateFirmBackupUi({ busyOp: false });
     }
   };
+
+  if (phase === 'stage2' && screen === 'top' && bootSplash) {
+    return (
+      <div className="w-full h-full bg-slate-950 text-slate-100 flex flex-col items-center justify-center gap-3 p-4 select-none">
+        <CtrSpritePreview sprite={bootSplash.logo} pixelSize={6} />
+        <div className="text-center font-mono">
+          <div className="text-xs font-bold tracking-wider" style={{ color: bootSplash.accentColor }}>
+            {bootSplash.headline}
+          </div>
+          <div className="text-[9.5px] text-slate-400 mt-0.5">{bootSplash.subline}</div>
+        </div>
+      </div>
+    );
+  }
 
   if (
     phase === 'off' ||

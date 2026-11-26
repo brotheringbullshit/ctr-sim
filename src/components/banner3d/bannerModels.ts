@@ -3,7 +3,7 @@ import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.j
 import { AppletId } from '../../nand/types';
 import { BannerTextureSet } from './materials';
 
-export type BannerSceneKind = AppletId | 'folder' | 'empty-cartridge' | 'empty-slot';
+export type BannerSceneKind = AppletId | 'homebrew-custom' | 'folder' | 'empty-cartridge' | 'empty-slot';
 
 export interface BannerModelInstance {
   root: THREE.Group;
@@ -15,6 +15,7 @@ export interface BannerModelOptions {
   kind: BannerSceneKind;
   folderColor?: string;
   folderBadgeChar?: string;
+  accentColor?: string;
   isSoftwareGl: boolean;
 }
 
@@ -846,6 +847,49 @@ export function buildBannerModel(
         textures.starGridFloor.offset.y = -(t * 0.45) % 1;
         rock1.rotation.set(t * 0.7, t * 0.9, 0);
         rock2.rotation.set(-t * 0.6, t * 0.8, 0);
+      };
+      break;
+    }
+
+    case 'homebrew-launcher':
+    case 'homebrew-custom': {
+      const col = new THREE.Color(
+        opts.kind === 'homebrew-launcher' ? '#8b5cf6' : opts.accentColor || '#0ea5e9'
+      );
+      const coreMat = trackMat(
+        new THREE.MeshPhysicalMaterial({
+          color: col,
+          roughness: 0.2,
+          metalness: 0.25,
+          clearcoat: 0.85,
+        })
+      );
+      const trimMat = trackMat(
+        new THREE.MeshStandardMaterial({
+          color: 0xf8fafc,
+          roughness: 0.25,
+          metalness: 0.35,
+        })
+      );
+
+      const cube = new THREE.Mesh(trackGeo(new RoundedBoxGeometry(1.15, 1.15, 1.15, 3, 0.14)), coreMat);
+      const ringGeo = trackGeo(new THREE.TorusGeometry(1.12, 0.065, 12, 36));
+      const ring = new THREE.Mesh(ringGeo, trimMat);
+      ring.rotation.x = Math.PI / 3;
+
+      const nodeGeo = trackGeo(new THREE.OctahedronGeometry(0.18, 0));
+      const node1 = new THREE.Mesh(nodeGeo, trimMat);
+      node1.position.set(1.15, 0.35, 0);
+      const node2 = new THREE.Mesh(nodeGeo, trimMat);
+      node2.position.set(-1.15, -0.35, 0);
+
+      subject.add(cube, ring, node1, node2);
+      animateFn = (t) => {
+        cube.rotation.set(t * 0.75, t * 1.15, 0.2);
+        ring.rotation.y = t * 0.9;
+        ring.rotation.z = Math.sin(t * 1.3) * 0.35;
+        node1.position.set(Math.cos(t * 2) * 1.18, Math.sin(t * 2) * 0.45, Math.sin(t * 2) * 0.5);
+        node2.position.set(-Math.cos(t * 2) * 1.18, -Math.sin(t * 2) * 0.45, -Math.sin(t * 2) * 0.5);
       };
       break;
     }

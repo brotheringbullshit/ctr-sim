@@ -18,6 +18,7 @@ import {
 } from '../nand/types';
 import { soundEngine } from '../audio/soundEngine';
 import { fcram } from '../ram/fcram';
+import { parseSpriteAsset } from '../nand/ncch';
 
 export interface BootCallbacks {
   onPhaseChange: (phase: BootPhase) => void;
@@ -476,6 +477,27 @@ export async function runBootSequence(
     fcram.writeSystemConfigCache(config);
     fcram.writeCtrNandCache(archive);
     fcram.writeUserDataCache(userData);
+
+    // Load boot splash pixel sprite & banner directly from Shared Font / Boot Data Archive (0004009B00014002) RomFS
+    const sharedFontRomfs = archive.titleContent?.['0004009B00014002']?.romfs;
+    if (sharedFontRomfs?.['boot_logo.spr'] && sharedFontRomfs?.['boot_banner.json']) {
+      try {
+        const logo = parseSpriteAsset(sharedFontRomfs['boot_logo.spr']);
+        const banner = JSON.parse(sharedFontRomfs['boot_banner.json']) as {
+          headline?: string;
+          subline?: string;
+          accentColor?: string;
+        };
+        fcram.setBootSplashAsset({
+          logo,
+          headline: banner.headline ?? 'HORIZON OS',
+          subline: banner.subline ?? 'CTRNAND Mounted',
+          accentColor: banner.accentColor ?? '#38bdf8',
+        });
+      } catch {
+        // Ignore malformed optional boot splash asset
+      }
+    }
 
     const id0Short = config.identity?.id0.slice(0, 10) ?? '0000000000';
     callbacks.onLog(

@@ -23,12 +23,15 @@ import {
   getDefaultSystemConfig,
   getDefaultTwlPartitionData,
   getDefaultUserSaveData,
+  getPartitionByteSize,
   parseAgbSavePartition,
   parseCtrNandVolumePartition,
   parseFirmPartition,
   parseNcsdHeader,
   parseTwlPartition,
 } from './payloads';
+import { buildFat16MbrImage, Fat16BuildFile, parseFat16MbrImage } from './fat16';
+import { DecodedNcchApp, decodeNcchContainer } from './ncch';
 import {
   applyKeyslotOverrides,
   bytesToHex,
@@ -50,7 +53,7 @@ const DB_NAME = 'CTR_SIM_VIRTUAL_NAND_V1';
 const DB_VERSION = 1;
 const STORE_CHUNKS = 'nand_chunks';
 const STORE_META = 'nand_meta';
-const CURRENT_CRYPTO_VERSION = 5;
+const CURRENT_CRYPTO_VERSION = 7;
 
 export interface StoredChunkRecord {
   chunkIndex: number;
@@ -267,6 +270,133 @@ class NandIDBDriver {
     return this.enqueueWrite(async () => {
       const vol = await this.readCurrentCtrNandVolume();
       await this.writeCtrNandVolume({ ...vol, archive });
+    });
+  }
+
+  /**
+   * Lists every real file currently stored inside the encrypted CTRNAND MBR+FAT16 image in IndexedDB.
+   */
+  async listCtrNandFiles(): Promise<{
+    volumeLabel: string;
+    totalClusters: number;
+    usedClusters: number;
+    bytesPerSector: number;
+    files: Array<{ path: string; size: number; data: Uint8Array }>;
+  }> {
+    const dec = await this.readDecryptedPartition('ctrnand');
+    const parsed = parseFat16MbrImage(dec);
+    if (!parsed.ok) {
+      throw new Error(`CTRNAND FAT16 mount failed: ${parsed.reason}`);
+    }
+    const files = Array.from(parsed.files.entries())
+      .map(([path, data]) => ({ path, size: data.byteLength, data }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    return {
+      volumeLabel: parsed.volumeLabel,
+      totalClusters: parsed.totalClusters,
+      usedClusters: parsed.usedClusters,
+      bytesPerSector: parsed.bytesPerSector,
+      files,
+    };
+  }
+
+  /**
+   * Reads a single file directly from the encrypted CTRNAND FAT16 partition in IndexedDB (pulses NAND I/O).
+   */
+  async readCtrNandFile(path: string): Promise<Uint8Array | null> {
+    const dec = await this.readDecryptedPartition('ctrnand');
+    const parsed = parseFat16MbrImage(dec);
+    if (!parsed.ok) {
+      throw new Error(`CTRNAND FAT16 mount failed: ${parsed.reason}`);
+    }
+    return parsed.files.get(path) ?? null;
+  }
+
+  /**
+   * Reads and decodes a title's main NCCH container (`00000000.app`) directly from CTRNAND FAT16.
+   */
+  async readTitleNcchFromNand(titleId: string): Promise<DecodedNcchApp | null> {
+    const cleanTid = titleId.trim().toUpperCase();
+    const high = cleanTid.slice(0, 8);
+    const low = cleanTid.slice(8, 16);
+    const appPath = `/title/${high}/${low}/content/00000000.app`;
+    const bytes = await this.readCtrNandFile(appPath);
+    if (!bytes) return null;
+    return decodeNcchContainer(bytes, appPath);
+  }
+
+  /**
+   * Reads only the RomFS virtual file table from a title's `00000000.app` on CTRNAND FAT16.
+   */
+  async readTitleRomFsFromNand(titleId: string): Promise<Record<string, string> | null> {
+    const ncch = await this.readTitleNcchFromNand(titleId);
+    return ncch?.romfs ?? null;
+  }
+
+  /**
+   * Writes or overwrites a file directly inside CTRNAND FAT16, re-building MBR+FAT16 and re-encrypting via Keyslot 0x04.
+   */
+  writeCtrNandFile(path: string, data: Uint8Array): Promise<CtrNandVolumeData | null> {
+    return this.enqueueWrite(async () => {
+      const dec = await this.readDecryptedPartition('ctrnand');
+      const parsed = parseFat16MbrImage(dec);
+      if (!parsed.ok) {
+        throw new Error(`CTRNAND FAT16 mount failed: ${parsed.reason}`);
+      }
+      const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+      const fileEntries: Fat16BuildFile[] = [];
+      let replaced = false;
+      for (const [p, existing] of parsed.files.entries()) {
+        if (p === normalizedPath) {
+          fileEntries.push({ path: p, data });
+          replaced = true;
+        } else {
+          fileEntries.push({ path: p, data: existing });
+        }
+      }
+      if (!replaced) {
+        fileEntries.push({ path: normalizedPath, data });
+      }
+      const size = getPartitionByteSize('ctrnand');
+      const nextFatImg = buildFat16MbrImage(size, parsed.volumeLabel || 'CTR', fileEntries);
+      const encrypted = await encryptPartition('ctrnand', nextFatImg);
+      await this.writePartitionRaw('ctrnand', encrypted);
+
+      const volParsed = parseCtrNandVolumePartition(nextFatImg);
+      return volParsed.ok ? volParsed.data : null;
+    });
+  }
+
+  /**
+   * Deletes a file from CTRNAND FAT16 and commits the updated encrypted FAT16 image to IndexedDB.
+   */
+  deleteCtrNandFile(path: string): Promise<{ deleted: boolean; volume?: CtrNandVolumeData }> {
+    return this.enqueueWrite(async () => {
+      const dec = await this.readDecryptedPartition('ctrnand');
+      const parsed = parseFat16MbrImage(dec);
+      if (!parsed.ok) {
+        throw new Error(`CTRNAND FAT16 mount failed: ${parsed.reason}`);
+      }
+      const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+      if (!parsed.files.has(normalizedPath)) {
+        return { deleted: false };
+      }
+      const fileEntries: Fat16BuildFile[] = [];
+      for (const [p, existing] of parsed.files.entries()) {
+        if (p !== normalizedPath) {
+          fileEntries.push({ path: p, data: existing });
+        }
+      }
+      const size = getPartitionByteSize('ctrnand');
+      const nextFatImg = buildFat16MbrImage(size, parsed.volumeLabel || 'CTR', fileEntries);
+      const encrypted = await encryptPartition('ctrnand', nextFatImg);
+      await this.writePartitionRaw('ctrnand', encrypted);
+
+      const volParsed = parseCtrNandVolumePartition(nextFatImg);
+      return {
+        deleted: true,
+        volume: volParsed.ok ? volParsed.data : undefined,
+      };
     });
   }
 

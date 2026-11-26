@@ -39,6 +39,9 @@ import {
   writeUint32LE,
 } from './crypto';
 import { buildFat16MbrImage, Fat16BuildFile, jsonToBytes, parseFat16MbrImage } from './fat16';
+import { base64ToBytes, bytesToBase64, parse3dsxBinary, SmdhMetadata } from '../sdk/abi3dsx';
+import { decodeNcchContainer, encodeNcchContainer, NcchExeFsPayload } from './ncch';
+import { BUILTIN_TITLE_CONTENT } from './builtInAssets';
 
 export function getPartitionByteSize(id: PartitionId): number {
   const spec = NAND_PARTITIONS.find((p) => p.id === id);
@@ -218,6 +221,19 @@ export function getDefaultSystemTitles(): SystemTitleEntry[] {
       blocks: 40,
       description: 'Interactive stereographic optical viewfinder & test-pattern depth calibrator.',
     },
+    {
+      titleId: '00040000000F1000',
+      appletId: 'homebrew-launcher',
+      shortName: 'Homebrew & SDK',
+      fullName: 'CTR-SIM Homebrew & DevKit SDK',
+      publisher: 'CTR Homebrew',
+      version: 'v1.0.0',
+      accentColor: '#8b5cf6',
+      secondaryColor: '#ede9fe',
+      chimeFreqs: [523.25, 659.25, 783.99, 1046.5],
+      blocks: 42,
+      description: 'Develop, compile (.3dsx), install, and run custom dual-screen 3D games using the libctr API/ABI.',
+    },
   ];
 }
 
@@ -255,6 +271,21 @@ const CTR_TITLE_BLUEPRINTS: RawTitleBlueprint[] = [
     hasManual: true,
     appletId: 'cartridge',
     description: 'Playable dual-screen arcade shooter mounted via Game Card / NCSD NCCH container.',
+  },
+  {
+    titleId: '00040000000F1000',
+    productCode: 'CTR-H-BREW',
+    publisher: 'CTR Homebrew',
+    shortName: 'Homebrew & SDK',
+    fullName: 'CTR-SIM Homebrew & DevKit SDK',
+    version: 'v1.0.0',
+    titleVersion: 1024,
+    mediaType: 'NAND',
+    blocks: 42,
+    exefsKb: 160,
+    romfsKb: 512,
+    appletId: 'homebrew-launcher',
+    description: 'Built-in .3dsx Launcher, DevKit IDE, and libctr API/ABI runtime environment.',
   },
   {
     titleId: '0004000E00030800',
@@ -737,11 +768,20 @@ export function getDefaultCtrNandArchive(titles = getDefaultSystemTitles()): Ctr
     }
   }
 
+  const titleContent: NonNullable<CtrNandArchiveData['titleContent']> = {};
+  for (const [tid, content] of Object.entries(BUILTIN_TITLE_CONTENT)) {
+    titleContent[tid] = {
+      ...(content.exefs ? { exefs: { ...content.exefs } } : {}),
+      ...(content.romfs ? { romfs: { ...content.romfs } } : {}),
+    };
+  }
+
   return {
     homeMenuTitleId: '0004003000008F02',
     sharedFontHash: '7a9e31c4f02b',
     titles,
     packages,
+    titleContent,
     dbs: {
       titleDb,
       importDb,
@@ -770,7 +810,7 @@ export function getDefaultUserSaveData(): UserSaveData {
       { type: 'app', appletId: 'game-notes' },
       { type: 'app', appletId: 'browser' },
       { type: 'folder', folderId: 'fld-sys' },
-      { type: 'empty' },
+      { type: 'app', appletId: 'homebrew-launcher' },
       { type: 'empty' },
       { type: 'empty' },
       { type: 'empty' },
@@ -1180,42 +1220,16 @@ function encodeTmdFile(tmd: TitlePackage['tmd']): Uint8Array {
 function encodeNcchAppFile(
   pkg: TitlePackage,
   app: TitlePackage['apps'][number],
-  appletEntry?: SystemTitleEntry
+  appletEntry?: SystemTitleEntry,
+  embedded?: { exefs?: NcchExeFsPayload; romfs?: Record<string, string> }
 ): Uint8Array {
-  const manifestObj = {
+  return encodeNcchContainer(
+    pkg,
     app,
-    packageMeta: {
-      titleId: pkg.titleId,
-      titleIdHigh: pkg.titleIdHigh,
-      titleIdLow: pkg.titleIdLow,
-      productCode: pkg.productCode,
-      publisher: pkg.publisher,
-      shortName: pkg.shortName,
-      fullName: pkg.fullName,
-      mediaType: pkg.mediaType,
-      basePath: pkg.basePath,
-      appletId: pkg.appletId,
-      blocks: pkg.blocks,
-      description: pkg.description,
-    },
-    appletEntry: app.contentIndex === 0 ? appletEntry : undefined,
-  };
-  const body = jsonToBytes(manifestObj);
-  const out = new Uint8Array(0x200 + body.byteLength);
-
-  // Authentic NCCH header layout (0x000..0x1FF): "NCCH" magic at 0x100
-  writeAsciiFixed(out, 0x100, 'NCCH', 4);
-  writeUint32LE(out, 0x104, Math.ceil(out.byteLength / MEDIA_UNIT_SIZE)); // Content size in 0x200 MU
-  const tidBytes = hexToBytes(pkg.titleId.padStart(16, '0').slice(0, 16));
-  out.set(tidBytes, 0x108); // Partition ID
-  writeAsciiFixed(out, 0x110, app.makerCode || '01', 2);
-  out[0x112] = 0x02; // NCCH v2
-  out.set(tidBytes, 0x118); // Program ID
-  writeAsciiFixed(out, 0x150, pkg.productCode.slice(0, 16), 16);
-  writeUint32LE(out, 0x188, computeCRC32(body)); // ExeFS/Manifest digest check
-
-  out.set(body, 0x200);
-  return out;
+    appletEntry,
+    app.contentIndex === 0 ? embedded?.exefs : undefined,
+    app.contentIndex === 0 ? embedded?.romfs : undefined
+  );
 }
 
 export function buildCtrNandVolumePartition(
@@ -1290,10 +1304,20 @@ export function buildCtrNandVolumePartition(
       data: encodeTmdFile(pkg.tmd),
     });
     const appletEntry = pkg.appletId ? titlesByApplet.get(pkg.appletId) : undefined;
+    const embeddedContent = volume.archive.titleContent
+      ? volume.archive.titleContent[pkg.titleId]
+      : BUILTIN_TITLE_CONTENT[pkg.titleId];
     for (const app of pkg.apps) {
       files.push({
         path: `${contentDir}/${app.fileName}`,
-        data: encodeNcchAppFile(pkg, app, appletEntry),
+        data: encodeNcchAppFile(pkg, app, appletEntry, embeddedContent),
+      });
+    }
+    const codeB64 = volume.archive.homebrewCode?.[pkg.titleId];
+    if (codeB64) {
+      files.push({
+        path: `${contentDir}/code.3dsx`,
+        data: base64ToBytes(codeB64),
       });
     }
   }
@@ -1341,6 +1365,17 @@ export function buildCtrNandVolumePartition(
       nandFsMeta: volume.archive.nandFsMeta,
     }),
   });
+
+  if (volume.userData.homebrewSaves) {
+    for (const [tid, saveRaw] of Object.entries(volume.userData.homebrewSaves)) {
+      if (saveRaw) {
+        files.push({
+          path: `${dataRoot}/savedata/${tid}.json`,
+          data: encodeUtf8(saveRaw),
+        });
+      }
+    }
+  }
 
   return buildFat16MbrImage(size, 'CTR', files);
 }
@@ -1432,11 +1467,19 @@ export function parseCtrNandVolumePartition(
       '/dbs/certs.db'
     );
 
-    // 3. Reconstruct OS & Applet TitlePackages + SystemTitleEntry[] directly from /title/<High>/<Low>/content/
+    // 3. Reconstruct OS & Applet TitlePackages + SystemTitleEntry[] + ExeFS/RomFS directly from /title/<High>/<Low>/content/
     const contentBuckets = new Map<
       string,
-      { tmd?: TitleMetadataTmd; apps: NcchAppFile[]; pkgMeta?: Omit<TitlePackage, 'tmd' | 'apps'>; applet?: SystemTitleEntry }
+      {
+        tmd?: TitleMetadataTmd;
+        apps: NcchAppFile[];
+        pkgMeta?: Omit<TitlePackage, 'tmd' | 'apps'>;
+        applet?: SystemTitleEntry;
+      }
     >();
+
+    const homebrewCode: Record<string, string> = {};
+    const titleContent: NonNullable<CtrNandArchiveData['titleContent']> = {};
 
     for (const [path, fileBytes] of fat.files.entries()) {
       const m = /^\/title\/([0-9A-Fa-f]{8})\/([0-9A-Fa-f]{8})\/content\/(.+)$/.exec(path);
@@ -1448,37 +1491,56 @@ export function parseCtrNandVolumePartition(
         contentBuckets.set(tidKey, bucket);
       }
       const fname = m[3];
-      if (fname.endsWith('.tmd')) {
+      if (fname === 'code.3dsx') {
+        homebrewCode[tidKey] = bytesToBase64(fileBytes);
+      } else if (fname.endsWith('.tmd')) {
         bucket.tmd = parseTaggedDbFile<TitleMetadataTmd>(fileBytes, 'TMD0', path);
       } else if (fname.endsWith('.app')) {
-        if (fileBytes.byteLength < 0x200 || readAsciiFixed(fileBytes, 0x100, 4) !== 'NCCH') {
-          throw new Error(`Invalid NCCH magic inside ${path}`);
+        const decoded = decodeNcchContainer(fileBytes, path);
+        bucket.apps.push(decoded.manifest.app);
+        if (!bucket.pkgMeta) bucket.pkgMeta = decoded.manifest.packageMeta;
+        if (decoded.manifest.appletEntry) bucket.applet = decoded.manifest.appletEntry;
+        if (decoded.exefs || decoded.romfs) {
+          titleContent[tidKey] = {
+            ...(titleContent[tidKey] ?? {}),
+            ...(decoded.exefs ? { exefs: decoded.exefs } : {}),
+            ...(decoded.romfs ? { romfs: decoded.romfs } : {}),
+          };
         }
-        const body = fileBytes.subarray(0x200);
-        if (computeCRC32(body) !== readUint32LE(fileBytes, 0x188)) {
-          throw new Error(`NCCH payload CRC32 mismatch inside ${path}`);
-        }
-        const parsedApp = JSON.parse(decodeUtf8(body)) as {
-          app: NcchAppFile;
-          packageMeta: Omit<TitlePackage, 'tmd' | 'apps'>;
-          appletEntry?: SystemTitleEntry;
-        };
-        bucket.apps.push(parsedApp.app);
-        if (!bucket.pkgMeta) bucket.pkgMeta = parsedApp.packageMeta;
-        if (parsedApp.appletEntry) bucket.applet = parsedApp.appletEntry;
       }
     }
 
     const packages: TitlePackage[] = [];
     const titles: SystemTitleEntry[] = [];
-    for (const bucket of contentBuckets.values()) {
-      if (bucket.tmd && bucket.pkgMeta) {
+    for (const [tidKey, bucket] of contentBuckets.entries()) {
+      if (bucket.tmd) {
         bucket.apps.sort((a, b) => a.contentIndex - b.contentIndex);
-        packages.push({
-          ...bucket.pkgMeta,
-          tmd: bucket.tmd,
-          apps: bucket.apps,
-        });
+        const dbMatch =
+          titleDb.find((d) => d.titleId === tidKey) ?? importDb.find((d) => d.titleId === tidKey);
+        const fallbackMeta: Omit<TitlePackage, 'tmd' | 'apps'> | undefined = dbMatch
+          ? {
+              titleId: dbMatch.titleId,
+              titleIdHigh: dbMatch.titleIdHigh,
+              titleIdLow: dbMatch.titleIdLow,
+              productCode: dbMatch.productCode,
+              publisher: 'Nintendo',
+              shortName: dbMatch.name,
+              fullName: dbMatch.name,
+              mediaType: dbMatch.mediaType,
+              basePath: dbMatch.installPath,
+              appletId: dbMatch.launchableAppletId,
+              blocks: dbMatch.blocks,
+              description: dbMatch.name,
+            }
+          : undefined;
+        const pkgMeta = bucket.pkgMeta ?? fallbackMeta;
+        if (pkgMeta) {
+          packages.push({
+            ...pkgMeta,
+            tmd: bucket.tmd,
+            apps: bucket.apps,
+          });
+        }
       }
       if (bucket.applet && (bucket.applet.appletId as string) !== 'nand-tool') {
         titles.push(bucket.applet);
@@ -1519,6 +1581,15 @@ export function parseCtrNandVolumePartition(
       nandFsMeta: CtrNandArchiveData['nandFsMeta'];
     };
 
+    const homebrewSaves: Record<string, string> = {};
+    const savePrefix = `${dataRoot}/savedata/`;
+    for (const [path, fileBytes] of fat.files.entries()) {
+      if (path.startsWith(savePrefix) && path.endsWith('.json')) {
+        const tid = path.slice(savePrefix.length, -5);
+        homebrewSaves[tid] = decodeUtf8(fileBytes);
+      }
+    }
+
     const userData: UserSaveData = {
       slots: homeJson.slots.map((slot) =>
         slot.type === 'app' && (slot.appletId as string) === 'nand-tool' ? { type: 'empty' } : slot
@@ -1529,6 +1600,7 @@ export function parseCtrNandVolumePartition(
       miis,
       synthPattern: audioGameJson.synthPattern,
       cartridgeHighScore: audioGameJson.cartridgeHighScore,
+      homebrewSaves: Object.keys(homebrewSaves).length > 0 ? homebrewSaves : undefined,
       sysdataArchives: homeJson.sysdataArchives,
       extdataArchives: notesJson.extdataArchives,
     };
@@ -1538,6 +1610,8 @@ export function parseCtrNandVolumePartition(
       sharedFontHash: homeJson.sharedFontHash,
       titles,
       packages,
+      homebrewCode: Object.keys(homebrewCode).length > 0 ? homebrewCode : undefined,
+      titleContent: Object.keys(titleContent).length > 0 ? titleContent : undefined,
       dbs: { titleDb, importDb, ticketDb, certsDb },
       nandFsMeta: audioGameJson.nandFsMeta,
     };
@@ -1554,6 +1628,130 @@ export function parseCtrNandVolumePartition(
       reason: err instanceof Error ? err.message : 'Failed reading CTRNAND FAT16 files',
     };
   }
+}
+
+/**
+ * Installs or updates a compiled .3dsx binary onto CTRNAND FAT16:
+ * builds NCCH .app + .tmd, registers in title.db & ticket.db, writes code.3dsx,
+ * and adds a HOME Menu tile slot.
+ */
+export function installHomebrewPackageToCtrNand(
+  archive: CtrNandArchiveData,
+  userData: UserSaveData,
+  binary3dsx: Uint8Array
+): {
+  nextArchive: CtrNandArchiveData;
+  nextUserData: UserSaveData;
+  smdh: SmdhMetadata;
+} {
+  const parsed = parse3dsxBinary(binary3dsx);
+  const { smdh } = parsed;
+  const tid = smdh.titleId;
+
+  const built = buildPackageAndTicketFromBlueprint(
+    {
+      titleId: tid,
+      productCode: smdh.productCode,
+      publisher: smdh.publisher,
+      shortName: smdh.shortTitle,
+      fullName: smdh.longTitle,
+      version: smdh.version,
+      titleVersion: 1024,
+      mediaType: 'NAND',
+      blocks: Math.max(4, Math.ceil(binary3dsx.byteLength / 1024)),
+      exefsKb: Math.max(8, Math.ceil(binary3dsx.byteLength / 1024)),
+      romfsKb: 4,
+      description: `${smdh.longTitle} (${smdh.accentColor}) compiled with libctr .3dsx ABI`,
+    },
+    'LocalHomebrew'
+  );
+
+  const nextPackages = [
+    ...archive.packages.filter((p) => p.titleId !== tid),
+    built.pkg,
+  ];
+  const nextTitleDb = [
+    ...archive.dbs.titleDb.filter((d) => d.titleId !== tid),
+    built.dbEntry,
+  ];
+  const nextTicketDb = [
+    ...archive.dbs.ticketDb.filter((t) => t.titleId !== tid),
+    built.ticket,
+  ];
+  const nextHomebrewCode = {
+    ...(archive.homebrewCode ?? {}),
+    [tid]: bytesToBase64(binary3dsx),
+  };
+
+  const nextArchive: CtrNandArchiveData = {
+    ...archive,
+    packages: nextPackages,
+    homebrewCode: nextHomebrewCode,
+    dbs: {
+      ...archive.dbs,
+      titleDb: nextTitleDb,
+      ticketDb: nextTicketDb,
+    },
+  };
+
+  const alreadyPinned = userData.slots.some(
+    (s) => s.type === 'homebrew' && s.titleId === tid
+  );
+  let nextSlots = [...userData.slots];
+  if (!alreadyPinned) {
+    const emptyIdx = nextSlots.findIndex((s) => s.type === 'empty');
+    if (emptyIdx !== -1) {
+      nextSlots[emptyIdx] = { type: 'homebrew', titleId: tid };
+    } else {
+      nextSlots.push({ type: 'homebrew', titleId: tid });
+    }
+  }
+
+  return {
+    nextArchive,
+    nextUserData: { ...userData, slots: nextSlots },
+    smdh,
+  };
+}
+
+export function uninstallHomebrewPackageFromCtrNand(
+  archive: CtrNandArchiveData,
+  userData: UserSaveData,
+  titleId: string
+): {
+  nextArchive: CtrNandArchiveData;
+  nextUserData: UserSaveData;
+} {
+  const nextCode = { ...(archive.homebrewCode ?? {}) };
+  delete nextCode[titleId];
+  const nextContent = archive.titleContent ? { ...archive.titleContent } : undefined;
+  if (nextContent) {
+    delete nextContent[titleId];
+  }
+  const nextSaves = { ...(userData.homebrewSaves ?? {}) };
+  delete nextSaves[titleId];
+
+  return {
+    nextArchive: {
+      ...archive,
+      packages: archive.packages.filter((p) => p.titleId !== titleId),
+      homebrewCode: Object.keys(nextCode).length > 0 ? nextCode : undefined,
+      titleContent:
+        nextContent && Object.keys(nextContent).length > 0 ? nextContent : undefined,
+      dbs: {
+        ...archive.dbs,
+        titleDb: archive.dbs.titleDb.filter((d) => d.titleId !== titleId),
+        ticketDb: archive.dbs.ticketDb.filter((t) => t.titleId !== titleId),
+      },
+    },
+    nextUserData: {
+      ...userData,
+      slots: userData.slots.map((s) =>
+        s.type === 'homebrew' && s.titleId === titleId ? { type: 'empty' } : s
+      ),
+      homebrewSaves: Object.keys(nextSaves).length > 0 ? nextSaves : undefined,
+    },
+  };
 }
 
 export interface NcsdPartitionTableEntry {

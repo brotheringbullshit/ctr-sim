@@ -13,6 +13,7 @@ interface Banner3DViewportProps {
   kind: BannerSceneKind;
   folderColor?: string;
   folderBadgeChar?: string;
+  accentColor?: string;
   depth3D: number;
 }
 
@@ -35,6 +36,7 @@ export const Banner3DViewport: React.FC<Banner3DViewportProps> = ({
   kind,
   folderColor,
   folderBadgeChar,
+  accentColor,
   depth3D,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -133,7 +135,7 @@ export const Banner3DViewport: React.FC<Banner3DViewportProps> = ({
 
     // Build initial banner model cleanly before first frame
     const initialModel = buildBannerModel(
-      { kind, folderColor, folderBadgeChar, isSoftwareGl },
+      { kind, folderColor, folderBadgeChar, accentColor, isSoftwareGl },
       textures
     );
     pivot.add(initialModel.root);
@@ -277,6 +279,7 @@ export const Banner3DViewport: React.FC<Banner3DViewportProps> = ({
         kind,
         folderColor,
         folderBadgeChar,
+        accentColor,
         isSoftwareGl: refs.isSoftwareGl,
       },
       refs.textures
@@ -285,7 +288,7 @@ export const Banner3DViewport: React.FC<Banner3DViewportProps> = ({
     refs.activeModel = nextModel;
     refs.popScale = 0.68;
     fcram.setVramBanner(kind, 3 * 1024 * 1024);
-  }, [kind, folderColor, folderBadgeChar]);
+  }, [kind, folderColor, folderBadgeChar, accentColor]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);

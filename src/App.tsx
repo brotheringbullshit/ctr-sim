@@ -5,6 +5,7 @@ import {
   BootStage2Header,
   ConsoleThemeId,
   CtrNandArchiveData,
+  CtrNandVolumeData,
   HomeFolder,
   LoadedSystemState,
   PartitionId,
@@ -25,15 +26,29 @@ import { SystemSettingsApplet } from './components/applets/SystemSettingsApplet'
 import { GameNotesApplet } from './components/applets/GameNotesApplet';
 import { ActivityLogApplet } from './components/applets/ActivityLogApplet';
 import { SoundStudioApplet } from './components/applets/SoundStudioApplet';
-import {
-  CartridgeGameApplet,
-  fireStarburstLaser,
-  moveStarburstShip,
-} from './components/applets/CartridgeGameApplet';
+import { CartridgeGameApplet } from './components/applets/CartridgeGameApplet';
 import {
   MiiMakerApplet,
   SimpleInfoApplet,
 } from './components/applets/MiscApplets';
+import { HomebrewLauncherApplet } from './components/applets/HomebrewLauncherApplet';
+import { HomebrewRuntime } from './sdk/HomebrewRuntime';
+import {
+  base64ToBytes,
+  build3dsxBinary,
+  GFX_BOTTOM,
+  GFX_TOP,
+  HID_KEYS,
+  parse3dsxBinary,
+  Parsed3dsxBinary,
+  SmdhMetadata,
+} from './sdk/abi3dsx';
+import { hidBridge } from './sdk/hidState';
+import { SAMPLE_HOMEBREW_APPS } from './sdk/samples';
+import {
+  installHomebrewPackageToCtrNand,
+  uninstallHomebrewPackageFromCtrNand,
+} from './nand/payloads';
 
 const THEME_CYCLE: ConsoleThemeId[] = [
   'classic-white',
@@ -53,6 +68,10 @@ export default function App() {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [openFolderId, setOpenFolderId] = useState<string | null>(null);
   const [activeApplet, setActiveApplet] = useState<AppletId | null>(null);
+  const [activeHomebrewTid, setActiveHomebrewTid] = useState<string | null>(null);
+  const [activeHomebrewProgram, setActiveHomebrewProgram] = useState<Parsed3dsxBinary | null>(null);
+  const [activeHomebrewRomfs, setActiveHomebrewRomfs] = useState<Record<string, string> | undefined>(undefined);
+  const [homebrewFault, setHomebrewFault] = useState<string | null>(null);
   const [appletLaunchTime, setAppletLaunchTime] = useState<number | null>(null);
 
   const [cartridgeInserted] = useState(true);
@@ -62,6 +81,23 @@ export default function App() {
 
   const abortRef = useRef<AbortController | null>(null);
   const busyTimerRef = useRef<number | null>(null);
+
+  // Expose CTR-SIM Developer SDK globally on window.CTR_SDK
+  useEffect(() => {
+    const win = window as unknown as Record<string, unknown>;
+    win.CTR_SDK = {
+      version: '1.0.0',
+      HID_KEYS,
+      GFX_TOP,
+      GFX_BOTTOM,
+      compile3dsx: build3dsxBinary,
+      parse3dsx: parse3dsxBinary,
+      samples: SAMPLE_HOMEBREW_APPS,
+    };
+    return () => {
+      delete win.CTR_SDK;
+    };
+  }, []);
 
   // Subscribe to IndexedDB chunk I/O pulses for the physical NAND LED
   useEffect(() => {
@@ -93,9 +129,14 @@ export default function App() {
 
       setPanicInfo(null);
       setActiveApplet(null);
+      setActiveHomebrewTid(null);
+      setActiveHomebrewProgram(null);
+      setActiveHomebrewRomfs(undefined);
+      setHomebrewFault(null);
       setOpenFolderId(null);
       setSelectedIndex(0);
       setSystemState(null);
+      hidBridge.resetAll();
 
       const res = await runBootSequence(
         {
@@ -154,6 +195,28 @@ export default function App() {
     return map;
   }, [systemState]);
 
+  const parsedHomebrewByTid = useMemo(() => {
+    const map: Record<string, Parsed3dsxBinary> = {};
+    const codeMap = systemState?.ctrNand.homebrewCode;
+    if (!codeMap) return map;
+    for (const [tid, b64] of Object.entries(codeMap)) {
+      try {
+        map[tid] = parse3dsxBinary(base64ToBytes(b64));
+      } catch {
+        // Ignore corrupt .3dsx entry
+      }
+    }
+    return map;
+  }, [systemState]);
+
+  const homebrewMetaByTid = useMemo(() => {
+    const map: Record<string, SmdhMetadata> = {};
+    for (const [tid, parsed] of Object.entries(parsedHomebrewByTid)) {
+      map[tid] = parsed.smdh;
+    }
+    return map;
+  }, [parsedHomebrewByTid]);
+
   const handleUpdateConfig = useCallback(async (nextConfig: SystemConfig) => {
     soundEngine.enabled = nextConfig.soundEnabled;
     fcram.writeSystemConfigCache(nextConfig);
@@ -174,6 +237,84 @@ export default function App() {
     );
     await nandDriver.saveCtrNandArchive(nextCtr);
   }, []);
+
+  const handleSyncVolume = useCallback((vol: CtrNandVolumeData) => {
+    soundEngine.enabled = vol.config.soundEnabled;
+    fcram.writeSystemConfigCache(vol.config);
+    fcram.writeCtrNandCache(vol.archive);
+    fcram.writeUserDataCache(vol.userData);
+    setSystemState((prev) =>
+      prev
+        ? {
+            ...prev,
+            config: vol.config,
+            ctrNand: vol.archive,
+            titles: vol.archive.titles,
+            userData: vol.userData,
+          }
+        : prev
+    );
+  }, []);
+
+  const handleWriteHomebrewSave = useCallback(
+    (titleId: string, rawJson: string | null) => {
+      const latestUser = fcram.readUserDataCache() ?? systemState?.userData;
+      if (!latestUser) return;
+      const nextSaves = { ...(latestUser.homebrewSaves ?? {}) };
+      if (rawJson === null) {
+        delete nextSaves[titleId];
+      } else {
+        nextSaves[titleId] = rawJson;
+      }
+      void handleUpdateUserData({
+        ...latestUser,
+        homebrewSaves: Object.keys(nextSaves).length > 0 ? nextSaves : undefined,
+      });
+    },
+    [systemState, handleUpdateUserData]
+  );
+
+  const handleInstallHomebrew = useCallback(
+    async (binary3dsx: Uint8Array) => {
+      const latestArchive = fcram.readCtrNandCache() ?? systemState?.ctrNand;
+      const latestUser = fcram.readUserDataCache() ?? systemState?.userData;
+      if (!latestArchive || !latestUser) return;
+      const { nextArchive, nextUserData } = installHomebrewPackageToCtrNand(
+        latestArchive,
+        latestUser,
+        binary3dsx
+      );
+      fcram.writeCtrNandCache(nextArchive);
+      fcram.writeUserDataCache(nextUserData);
+      setSystemState((prev) =>
+        prev ? { ...prev, ctrNand: nextArchive, titles: nextArchive.titles, userData: nextUserData } : prev
+      );
+      await nandDriver.saveCtrNandArchive(nextArchive);
+      await nandDriver.saveUserData(nextUserData);
+    },
+    [systemState]
+  );
+
+  const handleUninstallHomebrew = useCallback(
+    async (titleId: string) => {
+      const latestArchive = fcram.readCtrNandCache() ?? systemState?.ctrNand;
+      const latestUser = fcram.readUserDataCache() ?? systemState?.userData;
+      if (!latestArchive || !latestUser) return;
+      const { nextArchive, nextUserData } = uninstallHomebrewPackageFromCtrNand(
+        latestArchive,
+        latestUser,
+        titleId
+      );
+      fcram.writeCtrNandCache(nextArchive);
+      fcram.writeUserDataCache(nextUserData);
+      setSystemState((prev) =>
+        prev ? { ...prev, ctrNand: nextArchive, titles: nextArchive.titles, userData: nextUserData } : prev
+      );
+      await nandDriver.saveCtrNandArchive(nextArchive);
+      await nandDriver.saveUserData(nextUserData);
+    },
+    [systemState]
+  );
 
   const cartridgeTicketValid = useMemo(() => {
     if (!systemState) return true;
@@ -197,7 +338,7 @@ export default function App() {
   // Play each application's distinct banner jingle when selected on the HOME Menu
   const firstBootDoneRef = useRef(false);
   useEffect(() => {
-    if (phase !== 'home_menu' || activeApplet || !systemState) {
+    if (phase !== 'home_menu' || activeApplet || activeHomebrewTid || !systemState) {
       soundEngine.stopBannerJingle();
       return;
     }
@@ -216,10 +357,12 @@ export default function App() {
         return;
       }
       soundEngine.playBannerJingle(item.appletId);
+    } else if (item?.type === 'homebrew') {
+      soundEngine.playBannerJingle('homebrew-custom');
     } else {
       soundEngine.stopBannerJingle();
     }
-  }, [phase, activeApplet, systemState, openFolderId, selectedIndex, cartridgeInserted, cartridgeTicketValid]);
+  }, [phase, activeApplet, activeHomebrewTid, systemState, openFolderId, selectedIndex, cartridgeInserted, cartridgeTicketValid]);
 
   const handleLaunchApplet = useCallback(
     async (appletId: AppletId) => {
@@ -240,6 +383,7 @@ export default function App() {
 
       // Allocate simulated APPMEM heap inside 128 MB FCRAM
       fcram.allocateApplet(appletId);
+      setActiveHomebrewTid(null);
       setActiveApplet(appletId);
       setAppletLaunchTime(Date.now());
 
@@ -260,7 +404,58 @@ export default function App() {
     [systemState, titlesByApplet, handleUpdateUserData]
   );
 
+  const handleLaunchHomebrew = useCallback(
+    async (titleId: string) => {
+      if (!systemState) return;
+      const launchCheck = fcram.verifyTitleLaunch(titleId);
+      if (!launchCheck.ok) {
+        soundEngine.playError();
+        console.warn(`[HORIZON NS] Launch blocked for ${titleId}: ${launchCheck.reason}`);
+        return;
+      }
+
+      soundEngine.stopBannerJingle();
+      hidBridge.resetAll();
+      setActiveApplet(null);
+      setActiveHomebrewTid(titleId);
+      setActiveHomebrewProgram(null);
+      setActiveHomebrewRomfs(undefined);
+      setHomebrewFault(null);
+      setAppletLaunchTime(Date.now());
+
+      const tid = titleId.toUpperCase();
+      const codePath = `/title/${tid.slice(0, 8)}/${tid.slice(8, 16)}/content/code.3dsx`;
+      try {
+        const rawBytes = await nandDriver.readCtrNandFile(codePath);
+        if (!rawBytes) {
+          throw new Error(`Missing .3DSX binary on NAND: ctrnand:${codePath}`);
+        }
+        const prog = parse3dsxBinary(rawBytes);
+        const romfs = await nandDriver.readTitleRomFsFromNand(tid).catch(() => null);
+        soundEngine.playConfirm();
+        fcram.allocateHomebrewProcess(titleId, prog.smdh.shortTitle);
+        setActiveHomebrewProgram(prog);
+        setActiveHomebrewRomfs(romfs ?? undefined);
+      } catch (err) {
+        soundEngine.playError();
+        setHomebrewFault(err instanceof Error ? err.message : `Failed to load ${codePath}`);
+      }
+    },
+    [systemState]
+  );
+
   const handleExitApplet = useCallback(async () => {
+    hidBridge.resetAll();
+    if (activeHomebrewTid) {
+      soundEngine.playBack();
+      fcram.freeApplet(`hb:${activeHomebrewTid}`);
+      setActiveHomebrewTid(null);
+      setActiveHomebrewProgram(null);
+      setActiveHomebrewRomfs(undefined);
+      setHomebrewFault(null);
+      setAppletLaunchTime(null);
+      return;
+    }
     if (!activeApplet || !systemState) {
       setActiveApplet(null);
       return;
@@ -287,7 +482,7 @@ export default function App() {
       };
       await handleUpdateUserData({ ...currentUserData, activity: nextActivity });
     }
-  }, [activeApplet, appletLaunchTime, systemState, handleUpdateUserData]);
+  }, [activeApplet, activeHomebrewTid, appletLaunchTime, systemState, handleUpdateUserData]);
 
   const handleRepairPartition = async (id: PartitionId) => {
     await nandDriver.repairPartition(id);
@@ -311,9 +506,7 @@ export default function App() {
   // Directional navigation on console D-Pad / Circle Pad / Keyboard
   const handleDirection = useCallback(
     (dir: 'up' | 'down' | 'left' | 'right') => {
-      if (activeApplet === 'cartridge') {
-        if (dir === 'left') moveStarburstShip(-12);
-        if (dir === 'right') moveStarburstShip(12);
+      if (activeHomebrewTid || activeApplet === 'homebrew-launcher' || activeApplet === 'cartridge') {
         return;
       }
       if (phase !== 'home_menu' || activeApplet || !systemState) return;
@@ -337,12 +530,45 @@ export default function App() {
         return next;
       });
     },
-    [activeApplet, phase, systemState, openFolderId]
+    [activeApplet, activeHomebrewTid, phase, systemState, openFolderId]
+  );
+
+  const handleHoldDirection = useCallback(
+    (dir: 'up' | 'down' | 'left' | 'right', pressed: boolean) => {
+      const bit =
+        dir === 'up'
+          ? HID_KEYS.KEY_DUP
+          : dir === 'down'
+          ? HID_KEYS.KEY_DDOWN
+          : dir === 'left'
+          ? HID_KEYS.KEY_DLEFT
+          : HID_KEYS.KEY_DRIGHT;
+      hidBridge.setKey(bit, pressed);
+    },
+    []
+  );
+
+  const handleHoldButton = useCallback(
+    (btn: 'A' | 'B' | 'X' | 'Y' | 'L' | 'R' | 'SELECT' | 'START', pressed: boolean) => {
+      const map: Record<typeof btn, number> = {
+        A: HID_KEYS.KEY_A,
+        B: HID_KEYS.KEY_B,
+        X: HID_KEYS.KEY_X,
+        Y: HID_KEYS.KEY_Y,
+        L: HID_KEYS.KEY_L,
+        R: HID_KEYS.KEY_R,
+        SELECT: HID_KEYS.KEY_SELECT,
+        START: HID_KEYS.KEY_START,
+      };
+      hidBridge.setKey(map[btn], pressed);
+    },
+    []
   );
 
   const handleConsoleButton = useCallback(
     (btn: 'A' | 'B' | 'X' | 'Y' | 'SELECT' | 'START' | 'HOME' | 'POWER') => {
       if (btn === 'POWER') {
+        hidBridge.resetAll();
         if (phase === 'off') {
           const override = heldBootKey;
           setHeldBootKey('NONE');
@@ -353,6 +579,10 @@ export default function App() {
           fcram.reset();
           setPhase('off');
           setActiveApplet(null);
+          setActiveHomebrewTid(null);
+          setActiveHomebrewProgram(null);
+          setActiveHomebrewRomfs(undefined);
+          setHomebrewFault(null);
         }
         return;
       }
@@ -363,7 +593,7 @@ export default function App() {
       }
 
       if (btn === 'HOME') {
-        if (activeApplet) {
+        if (activeApplet || activeHomebrewTid) {
           void handleExitApplet();
         } else if (openFolderId) {
           soundEngine.playBack();
@@ -373,8 +603,7 @@ export default function App() {
         return;
       }
 
-      if (activeApplet === 'cartridge' && btn === 'A') {
-        fireStarburstLaser();
+      if (activeHomebrewTid || activeApplet === 'homebrew-launcher' || activeApplet === 'cartridge') {
         return;
       }
 
@@ -405,6 +634,8 @@ export default function App() {
             return;
           }
           void handleLaunchApplet(item.appletId);
+        } else if (item.type === 'homebrew') {
+          void handleLaunchHomebrew(item.titleId);
         } else if (item.type === 'folder') {
           soundEngine.playConfirm();
           setOpenFolderId(item.folderId);
@@ -415,6 +646,7 @@ export default function App() {
     [
       phase,
       activeApplet,
+      activeHomebrewTid,
       openFolderId,
       systemState,
       selectedIndex,
@@ -424,13 +656,73 @@ export default function App() {
       startBoot,
       handleExitApplet,
       handleLaunchApplet,
+      handleLaunchHomebrew,
     ]
   );
 
-  // Global keyboard bindings for desktop control
+  // Global keyboard bindings for desktop control + live 60fps HID input mask
   useEffect(() => {
+    const mapKeyToHid = (k: string): number => {
+      switch (k) {
+        case 'ArrowLeft':
+        case 'a':
+        case 'A':
+          return HID_KEYS.KEY_DLEFT;
+        case 'ArrowRight':
+        case 'd':
+        case 'D':
+          return HID_KEYS.KEY_DRIGHT;
+        case 'ArrowUp':
+        case 'w':
+        case 'W':
+          return HID_KEYS.KEY_DUP;
+        case 'ArrowDown':
+        case 's':
+        case 'S':
+          return HID_KEYS.KEY_DDOWN;
+        case 'z':
+        case 'Z':
+        case 'Enter':
+        case ' ':
+          return HID_KEYS.KEY_A;
+        case 'x':
+        case 'X':
+        case 'Escape':
+        case 'Backspace':
+          return HID_KEYS.KEY_B;
+        case 'c':
+        case 'C':
+        case 'i':
+        case 'I':
+          return HID_KEYS.KEY_X;
+        case 'v':
+        case 'V':
+        case 'k':
+        case 'K':
+          return HID_KEYS.KEY_Y;
+        case 'q':
+        case 'Q':
+          return HID_KEYS.KEY_L;
+        case 'e':
+        case 'E':
+          return HID_KEYS.KEY_R;
+        case 'Shift':
+          return HID_KEYS.KEY_SELECT;
+        case 'p':
+        case 'P':
+          return HID_KEYS.KEY_START;
+        default:
+          return 0;
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      const bit = mapKeyToHid(e.key);
+      if (bit) {
+        hidBridge.setKey(bit, true);
+      }
+
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         handleDirection('left');
@@ -449,12 +741,28 @@ export default function App() {
       } else if (e.key === 'Escape' || e.key === 'Backspace') {
         e.preventDefault();
         handleConsoleButton('B');
-      } else if (e.key.toLowerCase() === 'h') {
+      } else if (e.key.toLowerCase() === 'h' && !e.repeat) {
         handleConsoleButton('HOME');
       }
     };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const bit = mapKeyToHid(e.key);
+      if (bit) {
+        hidBridge.setKey(bit, false);
+      }
+    };
+
+    const onBlur = () => hidBridge.resetAll();
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
   }, [activeApplet, handleDirection, handleConsoleButton]);
 
   // Render Top & Bottom screen contents based on BootPhase & Active Applet
@@ -484,6 +792,7 @@ export default function App() {
               ctrNand={systemState.ctrNand}
               onUpdateConfig={handleUpdateConfig}
               onUpdateCtrNand={handleUpdateCtrNand}
+              onSyncVolume={handleSyncVolume}
               onFormatNand={() => void handleReflashAll()}
               onExit={() => void handleExitApplet()}
             />
@@ -532,6 +841,7 @@ export default function App() {
             <CartridgeGameApplet
               screen={screen}
               userData={systemState.userData}
+              depth3D={depth3D}
               language={systemState.config.language}
               onSaveHighScore={async (score) => {
                 const latestUser = fcram.readUserDataCache() ?? systemState.userData;
@@ -565,7 +875,72 @@ export default function App() {
               onExit={() => void handleExitApplet()}
             />
           );
+        case 'homebrew-launcher':
+          return (
+            <HomebrewLauncherApplet
+              screen={screen}
+              ctrNand={systemState.ctrNand}
+              userData={systemState.userData}
+              depth3D={depth3D}
+              onInstallHomebrew={handleInstallHomebrew}
+              onUninstallHomebrew={handleUninstallHomebrew}
+              onWriteSave={handleWriteHomebrewSave}
+              onLaunchInstalled={(tid) => void handleLaunchHomebrew(tid)}
+              onExit={() => void handleExitApplet()}
+            />
+          );
       }
+    }
+
+    if (activeHomebrewTid) {
+      if (homebrewFault) {
+        if (screen === 'top') {
+          return (
+            <div className="w-full h-full bg-slate-950 text-rose-100 p-4 flex flex-col justify-between font-mono select-none">
+              <div className="text-rose-400 font-bold text-xs border-b border-rose-900 pb-2">
+                ErrDisp · 3DSX Binary Load Fault
+              </div>
+              <div className="p-2.5 rounded bg-rose-950/60 border border-rose-700/60 text-[10.5px] text-rose-200 break-words">
+                {homebrewFault}
+              </div>
+              <div className="text-[9.5px] text-slate-400">
+                Reinstall the .3dsx package via Homebrew Launcher or Format NAND.
+              </div>
+            </div>
+          );
+        }
+        return (
+          <div className="w-full h-full bg-slate-900 text-slate-200 p-4 flex flex-col justify-between font-mono select-none">
+            <div className="text-xs text-rose-300 font-semibold">
+              Failed to execute {activeHomebrewTid} from CTRNAND FAT16.
+            </div>
+            <button
+              onClick={() => void handleExitApplet()}
+              className="w-full py-2 rounded bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold cursor-pointer"
+            >
+              Return to HOME Menu
+            </button>
+          </div>
+        );
+      }
+      if (!activeHomebrewProgram) {
+        return (
+          <div className="w-full h-full bg-slate-950 text-sky-300 flex items-center justify-center font-mono text-xs select-none">
+            Reading .3DSX from CTRNAND FAT16...
+          </div>
+        );
+      }
+      return (
+        <HomebrewRuntime
+          screen={screen}
+          program={activeHomebrewProgram}
+          romfsFiles={activeHomebrewRomfs}
+          depth3D={depth3D}
+          initialSaveRaw={systemState.userData.homebrewSaves?.[activeHomebrewTid]}
+          onWriteSave={handleWriteHomebrewSave}
+          onExit={() => void handleExitApplet()}
+        />
+      );
     }
 
     const activeFolder = openFolderId ? systemState.userData.folders[openFolderId] ?? null : null;
@@ -581,12 +956,13 @@ export default function App() {
           selectedItem={selectedItem}
           openFolder={activeFolder}
           titlesByApplet={titlesByApplet}
+          homebrewMetaByTid={homebrewMetaByTid}
           folders={systemState.userData.folders}
           cartridgeInserted={cartridgeInserted}
           cartridgeTicketValid={cartridgeTicketValid}
           cartridgeUpdateVersion={cartridgeUpdateVersion}
           depth3D={depth3D}
-          suspendedApplet={activeApplet}
+          suspendedApplet={activeApplet ?? (activeHomebrewTid ? 'homebrew' : null)}
         />
       );
     }
@@ -596,6 +972,7 @@ export default function App() {
         config={systemState.config}
         userData={systemState.userData}
         titlesByApplet={titlesByApplet}
+        homebrewMetaByTid={homebrewMetaByTid}
         selectedIndex={selectedIndex}
         openFolderId={openFolderId}
         cartridgeInserted={cartridgeInserted}
@@ -606,6 +983,8 @@ export default function App() {
           setSelectedIndex(idx);
         }}
         onLaunchApplet={(id) => void handleLaunchApplet(id)}
+        onLaunchHomebrew={(tid) => void handleLaunchHomebrew(tid)}
+        onUninstallHomebrew={(tid) => void handleUninstallHomebrew(tid)}
         onOpenFolder={(fid) => {
           soundEngine.playConfirm();
           setOpenFolderId(fid);
@@ -674,6 +1053,8 @@ export default function App() {
           onChangeDepth3D={setDepth3D}
           onPressDirection={handleDirection}
           onPressButton={handleConsoleButton}
+          onHoldDirection={handleHoldDirection}
+          onHoldButton={handleHoldButton}
         />
       </main>
     </div>

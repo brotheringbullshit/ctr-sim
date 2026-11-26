@@ -13,19 +13,23 @@ import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Code2,
   Disc,
   Folder,
   FolderPlus,
   Palette,
   PenLine,
   Sun,
+  Trash2,
   Wrench,
 } from 'lucide-react';
+import { SmdhMetadata } from '../sdk/abi3dsx';
 
 interface HomeMenuGridProps {
   config: SystemConfig;
   userData: UserSaveData;
   titlesByApplet: Record<string, SystemTitleEntry>;
+  homebrewMetaByTid?: Record<string, SmdhMetadata>;
   selectedIndex: number;
   openFolderId: string | null;
   cartridgeInserted: boolean;
@@ -33,6 +37,8 @@ interface HomeMenuGridProps {
   cartridgeUpdateVersion?: string | null;
   onSelectIndex: (index: number) => void;
   onLaunchApplet: (appletId: AppletId) => void;
+  onLaunchHomebrew?: (titleId: string) => void;
+  onUninstallHomebrew?: (titleId: string) => void;
   onOpenFolder: (folderId: string | null) => void;
   onChangeGridRows: (rows: 1 | 2 | 3) => void;
   onCycleBrightness: () => void;
@@ -46,6 +52,7 @@ export const HomeMenuGrid: React.FC<HomeMenuGridProps> = ({
   config,
   userData,
   titlesByApplet,
+  homebrewMetaByTid = {},
   selectedIndex,
   openFolderId,
   cartridgeInserted,
@@ -53,6 +60,8 @@ export const HomeMenuGrid: React.FC<HomeMenuGridProps> = ({
   cartridgeUpdateVersion = null,
   onSelectIndex,
   onLaunchApplet,
+  onLaunchHomebrew,
+  onUninstallHomebrew,
   onOpenFolder,
   onChangeGridRows,
   onCycleBrightness,
@@ -139,6 +148,8 @@ export const HomeMenuGrid: React.FC<HomeMenuGridProps> = ({
           return;
         }
         onLaunchApplet(item.appletId);
+      } else if (item.type === 'homebrew') {
+        onLaunchHomebrew?.(item.titleId);
       } else if (item.type === 'folder') {
         onOpenFolder(item.folderId);
         onSelectIndex(0);
@@ -156,6 +167,8 @@ export const HomeMenuGrid: React.FC<HomeMenuGridProps> = ({
         return;
       }
       onLaunchApplet(selectedItem.appletId);
+    } else if (selectedItem.type === 'homebrew') {
+      onLaunchHomebrew?.(selectedItem.titleId);
     } else if (selectedItem.type === 'folder') {
       onOpenFolder(selectedItem.folderId);
       onSelectIndex(0);
@@ -397,6 +410,29 @@ export const HomeMenuGrid: React.FC<HomeMenuGridProps> = ({
                         </span>
                       </div>
                     </button>
+                  ) : item.type === 'homebrew' ? (
+                    <button
+                      onClick={() => handleTileClick(idx, item)}
+                      className={`relative w-full h-full flex items-center justify-center transition-transform cursor-pointer p-1.5 rounded-2xl bg-gradient-to-b from-white to-slate-100 border border-slate-300 shadow-sm ${
+                        isSelected ? 'scale-[1.03]' : 'hover:scale-[1.01]'
+                      } ${isMovingSource ? 'ring-2 ring-amber-500' : ''}`}
+                    >
+                      <div
+                        className="w-full h-full rounded-xl flex flex-col items-center justify-center text-white font-mono shadow-inner relative overflow-hidden"
+                        style={{
+                          background: `linear-gradient(135deg, ${
+                            homebrewMetaByTid[item.titleId]?.accentColor ?? '#0ea5e9'
+                          }, #0f172a)`,
+                        }}
+                      >
+                        <span className="text-xs sm:text-sm font-black tracking-tight">
+                          {(homebrewMetaByTid[item.titleId]?.shortTitle ?? 'HB')
+                            .slice(0, 2)
+                            .toUpperCase()}
+                        </span>
+                        <span className="text-[7px] opacity-80 font-bold">3DSX</span>
+                      </div>
+                    </button>
                   ) : (
                     <button
                       onClick={() => handleTileClick(idx, item)}
@@ -442,9 +478,11 @@ export const HomeMenuGrid: React.FC<HomeMenuGridProps> = ({
       >
         <button
           onClick={() => {
-            if (selectedItem?.type === 'app') setShowManual((v) => !v);
+            if (selectedItem?.type === 'app' || selectedItem?.type === 'homebrew') {
+              setShowManual((v) => !v);
+            }
           }}
-          disabled={!selectedItem || selectedItem.type !== 'app'}
+          disabled={!selectedItem || (selectedItem.type !== 'app' && selectedItem.type !== 'homebrew')}
           className="px-3 py-1 rounded-lg font-semibold border transition-colors disabled:opacity-35 cursor-pointer whitespace-nowrap text-xs shadow-2xs"
           style={{
             borderColor: theme.slotBorder,
@@ -464,6 +502,8 @@ export const HomeMenuGrid: React.FC<HomeMenuGridProps> = ({
               : selectedItem.appletId === 'cartridge' && !cartridgeTicketValid
               ? 'Missing Ticket (.tik)'
               : getLocalizedTitle(selectedItem.appletId, config.language).shortName
+            : selectedItem?.type === 'homebrew'
+            ? homebrewMetaByTid[selectedItem.titleId]?.shortTitle ?? 'Homebrew'
             : selectedItem?.type === 'folder'
             ? userData.folders[selectedItem.folderId]?.name
             : t.emptySlot}
@@ -567,6 +607,44 @@ export const HomeMenuGrid: React.FC<HomeMenuGridProps> = ({
           </button>
         </div>
       )}
+
+      {showManual && selectedItem?.type === 'homebrew' && (
+        <div className="absolute inset-0 bg-slate-950/94 text-slate-100 p-5 flex flex-col justify-between z-30">
+          <div>
+            <div className="font-bold text-violet-400 text-base">
+              {homebrewMetaByTid[selectedItem.titleId]?.longTitle ?? 'Homebrew Title'}
+            </div>
+            <div className="font-mono text-slate-400 text-[11px] mt-1">
+              Title ID: {selectedItem.titleId} · {homebrewMetaByTid[selectedItem.titleId]?.productCode ?? 'CTR-H-BREW'} ·{' '}
+              {homebrewMetaByTid[selectedItem.titleId]?.version ?? 'v1.0.0'}
+            </div>
+            <p className="text-slate-300 text-xs mt-3 leading-relaxed">
+              Compiled libctr .3dsx executable installed in CTRNAND FAT16 (/title/00040000/
+              {selectedItem.titleId.slice(8)}/content/code.3dsx) with a LocalHomebrew Ticket in /dbs/ticket.db.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {onUninstallHomebrew && (
+              <button
+                onClick={() => {
+                  onUninstallHomebrew(selectedItem.titleId);
+                  setShowManual(false);
+                }}
+                className="px-3 py-2.5 rounded-lg bg-rose-900/80 hover:bg-rose-700 text-rose-100 font-semibold cursor-pointer text-xs flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Uninstall</span>
+              </button>
+            )}
+            <button
+              onClick={() => setShowManual(false)}
+              className="flex-1 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 font-semibold cursor-pointer text-xs shadow"
+            >
+              {t.close} {t.manual}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -663,6 +741,12 @@ function renderGlossyTile(id: AppletId, emptyCard: boolean) {
             <polygon points="24,9 44,25 28,21" fill="#38bdf8" />
             <polygon points="24,9 4,25 20,21" fill="#0284c7" />
           </svg>
+        </div>
+      );
+    case 'homebrew-launcher':
+      return (
+        <div className="w-full h-full rounded-xl bg-gradient-to-br from-violet-500 via-purple-600 to-indigo-800 flex items-center justify-center text-white relative overflow-hidden">
+          <Code2 className="w-1/2 h-1/2 drop-shadow" />
         </div>
       );
   }

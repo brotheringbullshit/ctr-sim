@@ -1,29 +1,43 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ConsoleThemeId,
   CtrNandArchiveData,
+  CtrNandVolumeData,
   NAND_PARTITIONS,
   SupportedLanguage,
   SystemConfig,
   TitleCategoryHigh,
+  TitlePackage,
   TitleTicket,
 } from '../../nand/types';
 import { HOME_THEMES } from '../themes';
 import { getTranslations, SUPPORTED_LANGUAGES } from '../../i18n/translations';
 import { soundEngine } from '../../audio/soundEngine';
 import { fcram, RamSnapshot } from '../../ram/fcram';
-import { getNandCidHex } from '../../nand/crypto';
+import { decodeUtf8, encodeUtf8, getNandCidHex } from '../../nand/crypto';
+import { nandDriver } from '../../nand/idbStorage';
+import {
+  DecodedNcchApp,
+  decodeNcchContainer,
+  encodeNcchContainer,
+  isValidSpriteAsset,
+} from '../../nand/ncch';
+import { CtrSpritePreview } from '../CtrSpritePreview';
 import {
   CheckCircle2,
   Cpu,
   Database,
+  FileCode2,
   FolderTree,
   Globe,
   HardDrive,
   KeyRound,
   Palette,
+  RefreshCw,
+  Save,
   ShieldAlert,
   Sliders,
+  Trash2,
   Volume2,
   Wifi,
 } from 'lucide-react';
@@ -34,6 +48,7 @@ interface SystemSettingsProps {
   ctrNand: CtrNandArchiveData;
   onUpdateConfig: (next: SystemConfig) => Promise<void>;
   onUpdateCtrNand: (next: CtrNandArchiveData) => Promise<void>;
+  onSyncVolume?: (vol: CtrNandVolumeData) => void;
   onFormatNand: () => void;
   onExit: () => void;
 }
@@ -47,12 +62,40 @@ const THEME_IDS: ConsoleThemeId[] = [
 ];
 
 type SettingsTab = 'config' | 'titles' | 'nand_fs';
+type NandSubTab = 'partitions' | 'explorer';
+type DirFilter = 'all' | '/title' | '/dbs' | '/rw' | '/data';
+
+interface Fat16Listing {
+  volumeLabel: string;
+  totalClusters: number;
+  usedClusters: number;
+  bytesPerSector: number;
+  files: Array<{ path: string; size: number; data: Uint8Array }>;
+}
 
 // Lightweight shared view state synchronizing System Settings Top & Bottom LCD screens
-let sharedSettingsUi: { tab: SettingsTab; selectedTitleId: string } = {
+let sharedSettingsUi: {
+  tab: SettingsTab;
+  selectedTitleId: string;
+  nandSubTab: NandSubTab;
+  dirFilter: DirFilter;
+  selectedPath: string | null;
+  selectedNcchSection: string; // 'exefs' or RomFS filename
+  editDraft: string;
+  explorerStatus: { ok: boolean; text: string } | null;
+  fat16Listing: Fat16Listing | null;
+} = {
   tab: 'config',
   selectedTitleId: '0004000000030800',
+  nandSubTab: 'explorer',
+  dirFilter: 'all',
+  selectedPath: null,
+  selectedNcchSection: 'exefs',
+  editDraft: '',
+  explorerStatus: null,
+  fat16Listing: null,
 };
+
 const settingsUiListeners = new Set<() => void>();
 
 function updateSettingsUi(patch: Partial<typeof sharedSettingsUi>) {
@@ -89,12 +132,66 @@ function getCategoryLabel(high: TitleCategoryHigh): string {
   }
 }
 
+function formatHexPreview(bytes: Uint8Array, maxBytes = 96): string {
+  const slice = bytes.subarray(0, maxBytes);
+  const lines: string[] = [];
+  for (let i = 0; i < slice.length; i += 8) {
+    const chunk = slice.subarray(i, i + 8);
+    const hex = Array.from(chunk)
+      .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
+      .join(' ')
+      .padEnd(23, ' ');
+    const ascii = Array.from(chunk)
+      .map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.'))
+      .join('');
+    lines.push(`${i.toString(16).padStart(4, '0')}: ${hex} | ${ascii}`);
+  }
+  return lines.join('\n');
+}
+
+function tryDecodeNcch(
+  file: { path: string; data: Uint8Array } | undefined
+): { ncch: DecodedNcchApp | null; error: string | null } {
+  if (!file || !file.path.endsWith('.app')) return { ncch: null, error: null };
+  try {
+    return { ncch: decodeNcchContainer(file.data, file.path), error: null };
+  } catch (err) {
+    return {
+      ncch: null,
+      error: err instanceof Error ? err.message : 'NCCH parse error',
+    };
+  }
+}
+
+function resolveInitialDraftForFile(
+  file: { path: string; data: Uint8Array }
+): { section: string; draft: string } {
+  if (file.path.endsWith('.app')) {
+    const { ncch } = tryDecodeNcch(file);
+    if (ncch) {
+      if (ncch.exefs?.code) {
+        return { section: 'exefs', draft: ncch.exefs.code };
+      }
+      const firstRomfs = ncch.romfs ? Object.keys(ncch.romfs)[0] : undefined;
+      if (firstRomfs && ncch.romfs) {
+        return { section: firstRomfs, draft: ncch.romfs[firstRomfs] };
+      }
+    }
+    return { section: 'exefs', draft: '' };
+  }
+  if (file.path.endsWith('.json')) {
+    return { section: 'json', draft: decodeUtf8(file.data) };
+  }
+  return { section: 'raw', draft: '' };
+}
+
 export const SystemSettingsApplet: React.FC<SystemSettingsProps> = ({
   screen,
   config,
   ctrNand,
   onUpdateConfig,
   onUpdateCtrNand,
+  onSyncVolume,
   onFormatNand,
   onExit,
 }) => {
@@ -113,6 +210,54 @@ export const SystemSettingsApplet: React.FC<SystemSettingsProps> = ({
     setRam(fcram.getSnapshot());
     return fcram.subscribe(() => setRam(fcram.getSnapshot()));
   }, [screen]);
+
+  const refreshFat16Listing = useCallback(async (keepPath?: string | null) => {
+    try {
+      const listing = await nandDriver.listCtrNandFiles();
+      const targetPath =
+        keepPath && listing.files.some((f) => f.path === keepPath)
+          ? keepPath
+          : sharedSettingsUi.selectedPath &&
+            listing.files.some((f) => f.path === sharedSettingsUi.selectedPath)
+          ? sharedSettingsUi.selectedPath
+          : null;
+      const targetFile = targetPath ? listing.files.find((f) => f.path === targetPath) : undefined;
+      if (targetFile) {
+        const init = resolveInitialDraftForFile(targetFile);
+        updateSettingsUi({
+          fat16Listing: listing,
+          selectedPath: targetPath,
+          selectedNcchSection: init.section,
+          editDraft: init.draft,
+        });
+      } else {
+        updateSettingsUi({
+          fat16Listing: listing,
+          selectedPath: targetPath,
+        });
+      }
+    } catch (err) {
+      updateSettingsUi({
+        explorerStatus: {
+          ok: false,
+          text: err instanceof Error ? err.message : 'Failed to mount CTRNAND FAT16',
+        },
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (screen === 'bottom' && ui.tab === 'nand_fs' && ui.nandSubTab === 'explorer' && !ui.fat16Listing) {
+      void refreshFat16Listing();
+    }
+  }, [screen, ui.tab, ui.nandSubTab, ui.fat16Listing, refreshFat16Listing]);
+
+  const selectedFatFile = useMemo(
+    () => ui.fat16Listing?.files.find((f) => f.path === ui.selectedPath) ?? undefined,
+    [ui.fat16Listing, ui.selectedPath]
+  );
+
+  const decodedNcchInfo = useMemo(() => tryDecodeNcch(selectedFatFile), [selectedFatFile]);
 
   const commit = async (patch: Partial<SystemConfig>) => {
     setSaving(true);
@@ -142,6 +287,7 @@ export const SystemSettingsApplet: React.FC<SystemSettingsProps> = ({
     soundEngine.playConfirm();
     try {
       await onUpdateCtrNand(next);
+      updateSettingsUi({ fat16Listing: null });
     } finally {
       setSaving(false);
     }
@@ -232,9 +378,144 @@ export const SystemSettingsApplet: React.FC<SystemSettingsProps> = ({
     }
   };
 
+  const handleSelectFatFile = (file: { path: string; size: number; data: Uint8Array }) => {
+    soundEngine.playCursorTick();
+    const init = resolveInitialDraftForFile(file);
+    updateSettingsUi({
+      selectedPath: file.path,
+      selectedNcchSection: init.section,
+      editDraft: init.draft,
+      explorerStatus: null,
+    });
+  };
+
+  const handleSelectNcchSection = (section: string) => {
+    if (!decodedNcchInfo.ncch) return;
+    soundEngine.playCursorTick();
+    let draft = '';
+    if (section === 'exefs') {
+      draft = decodedNcchInfo.ncch.exefs?.code ?? '';
+    } else if (decodedNcchInfo.ncch.romfs) {
+      draft = decodedNcchInfo.ncch.romfs[section] ?? '';
+    }
+    updateSettingsUi({
+      selectedNcchSection: section,
+      editDraft: draft,
+      explorerStatus: null,
+    });
+  };
+
+  const handleFlashFileToNand = async () => {
+    if (!selectedFatFile || saving) return;
+    setSaving(true);
+    try {
+      let bytesToWrite: Uint8Array;
+      if (selectedFatFile.path.endsWith('.app') && decodedNcchInfo.ncch) {
+        const ncch = decodedNcchInfo.ncch;
+        const pkgStub: TitlePackage = {
+          ...ncch.manifest.packageMeta,
+          tmd: {
+            fileName: '00000001.tmd',
+            titleId: ncch.manifest.packageMeta.titleId,
+            titleVersion: 1024,
+            versionString: 'v1.0.0',
+            titleType: ncch.manifest.packageMeta.titleIdHigh,
+            saveDataSizeBytes: 0,
+            sysVersion: '0004013800000002',
+            contentCount: 1,
+            contents: [],
+            signatureIssuer: 'Root-CA00000003-CP0000000b',
+            signatureHex: '00',
+          },
+          apps: [ncch.manifest.app],
+        };
+        let nextExefs = ncch.exefs;
+        let nextRomfs = ncch.romfs ? { ...ncch.romfs } : undefined;
+        if (ui.selectedNcchSection === 'exefs' && nextExefs) {
+          nextExefs = { ...nextExefs, code: ui.editDraft };
+        } else if (nextRomfs && ui.selectedNcchSection in nextRomfs) {
+          if (
+            ui.selectedNcchSection.endsWith('.json') ||
+            ui.selectedNcchSection.endsWith('.spr')
+          ) {
+            JSON.parse(ui.editDraft);
+          }
+          nextRomfs[ui.selectedNcchSection] = ui.editDraft;
+        }
+        bytesToWrite = encodeNcchContainer(
+          pkgStub,
+          ncch.manifest.app,
+          ncch.manifest.appletEntry,
+          nextExefs,
+          nextRomfs
+        );
+      } else if (selectedFatFile.path.endsWith('.json')) {
+        JSON.parse(ui.editDraft);
+        bytesToWrite = encodeUtf8(ui.editDraft);
+      } else {
+        return;
+      }
+
+      const updatedVol = await nandDriver.writeCtrNandFile(selectedFatFile.path, bytesToWrite);
+      if (updatedVol && onSyncVolume) {
+        onSyncVolume(updatedVol);
+      }
+      soundEngine.playConfirm();
+      await refreshFat16Listing(selectedFatFile.path);
+      updateSettingsUi({
+        explorerStatus: {
+          ok: true,
+          text: `Flashed ${selectedFatFile.path} (${bytesToWrite.byteLength} B) to FAT16`,
+        },
+      });
+    } catch (err) {
+      soundEngine.playError();
+      updateSettingsUi({
+        explorerStatus: {
+          ok: false,
+          text: err instanceof Error ? err.message : 'Write fault',
+        },
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteFatFile = async () => {
+    if (!selectedFatFile || saving) return;
+    setSaving(true);
+    try {
+      const targetPath = selectedFatFile.path;
+      const res = await nandDriver.deleteCtrNandFile(targetPath);
+      if (res.volume && onSyncVolume) {
+        onSyncVolume(res.volume);
+      }
+      soundEngine.playBack();
+      updateSettingsUi({
+        selectedPath: null,
+        editDraft: '',
+        explorerStatus: res.deleted
+          ? { ok: true, text: `Deleted ${targetPath} from CTRNAND FAT16` }
+          : { ok: false, text: `${targetPath} was not found` },
+      });
+      await refreshFat16Listing(null);
+    } catch (err) {
+      soundEngine.playError();
+      updateSettingsUi({
+        explorerStatus: {
+          ok: false,
+          text: err instanceof Error ? err.message : 'Delete failed',
+        },
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const currentLangMeta =
     SUPPORTED_LANGUAGES.find((l) => l.code === config.language) ?? SUPPORTED_LANGUAGES[0];
 
+  // ==================== TOP SCREEN ====================
   if (screen === 'top') {
     if (ui.tab === 'titles') {
       const pkg =
@@ -335,6 +616,112 @@ export const SystemSettingsApplet: React.FC<SystemSettingsProps> = ({
     }
 
     if (ui.tab === 'nand_fs') {
+      if (ui.nandSubTab === 'explorer' && selectedFatFile) {
+        const ncch = decodedNcchInfo.ncch;
+        let previewSprite: ReturnType<typeof JSON.parse> | null = null;
+        if (ncch?.romfs && ui.selectedNcchSection !== 'exefs') {
+          const rawRomfsVal = ncch.romfs[ui.selectedNcchSection];
+          if (rawRomfsVal && ui.selectedNcchSection.endsWith('.spr')) {
+            try {
+              const candidate = JSON.parse(rawRomfsVal) as unknown;
+              if (isValidSpriteAsset(candidate)) {
+                previewSprite = candidate;
+              }
+            } catch {
+              // invalid sprite draft
+            }
+          }
+        }
+
+        return (
+          <div className="w-full h-full bg-slate-950 text-slate-100 p-3 flex flex-col justify-between select-none font-mono text-[9px]">
+            <div className="min-h-0 flex-1 flex flex-col">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-1 gap-2 shrink-0">
+                <span className="text-sky-400 font-bold truncate">{selectedFatFile.path}</span>
+                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-emerald-300 text-[8px] shrink-0">
+                  {selectedFatFile.size.toLocaleString()} B
+                </span>
+              </div>
+
+              {decodedNcchInfo.error ? (
+                <div className="mt-2 p-2 rounded bg-rose-950/70 border border-rose-700 text-rose-200 text-[9px]">
+                  NCCH Fault: {decodedNcchInfo.error}
+                </div>
+              ) : ncch ? (
+                <div className="mt-1.5 flex-1 min-h-0 flex flex-col gap-1.5">
+                  <div className="grid grid-cols-2 gap-1.5 shrink-0">
+                    <div className="bg-slate-900 rounded p-1.5 border border-slate-800">
+                      <div className="text-[7.5px] text-slate-400 uppercase">NCCH Header (0x100)</div>
+                      <div className="text-white font-semibold truncate">
+                        {ncch.manifest.packageMeta.shortName} ({ncch.productCode})
+                      </div>
+                      <div className="text-[8px] text-sky-300 truncate">TID {ncch.programId}</div>
+                    </div>
+                    <div className="bg-slate-900 rounded p-1.5 border border-slate-800">
+                      <div className="text-[7.5px] text-slate-400 uppercase">Mounted Sections</div>
+                      <div className="text-emerald-300 font-semibold">
+                        ExeFS: {ncch.exefs ? `${ncch.exefs.code.length} chars` : 'none'}
+                      </div>
+                      <div className="text-amber-300 truncate">
+                        RomFS: {ncch.romfs ? `${Object.keys(ncch.romfs).length} asset(s)` : 'none'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Section Content Preview */}
+                  <div className="flex-1 min-h-0 bg-slate-900 rounded p-1.5 border border-slate-800 overflow-hidden flex flex-col">
+                    <div className="text-[7.5px] text-slate-400 uppercase mb-1 flex items-center justify-between shrink-0">
+                      <span>
+                        {ui.selectedNcchSection === 'exefs'
+                          ? 'ExeFS (.code)'
+                          : `RomFS (${ui.selectedNcchSection})`}
+                      </span>
+                      {previewSprite && (
+                        <span className="text-emerald-300">
+                          CTRSPR1 {previewSprite.width}×{previewSprite.height}
+                        </span>
+                      )}
+                    </div>
+                    {previewSprite ? (
+                      <div className="flex-1 flex items-center justify-center bg-slate-950/80 rounded border border-slate-800">
+                        <CtrSpritePreview
+                          sprite={previewSprite}
+                          pixelSize={previewSprite.width > 20 ? 5 : 6}
+                        />
+                      </div>
+                    ) : (
+                      <pre className="flex-1 overflow-hidden text-[8px] leading-tight text-slate-300 whitespace-pre-wrap break-all">
+                        {(ui.selectedNcchSection === 'exefs'
+                          ? ncch.exefs?.code ?? '(empty)'
+                          : ncch.romfs?.[ui.selectedNcchSection] ?? JSON.stringify(ncch.manifest.app, null, 2)
+                        ).slice(0, 420)}
+                      </pre>
+                    )}
+                  </div>
+                </div>
+              ) : selectedFatFile.path.endsWith('.json') ? (
+                <pre className="mt-1.5 flex-1 overflow-hidden bg-slate-900 rounded p-1.5 border border-slate-800 text-[8px] leading-tight text-emerald-200 whitespace-pre-wrap break-all">
+                  {decodeUtf8(selectedFatFile.data).slice(0, 520)}
+                </pre>
+              ) : (
+                <pre className="mt-1.5 flex-1 overflow-hidden bg-slate-900 rounded p-1.5 border border-slate-800 text-[8px] leading-tight text-cyan-200 whitespace-pre">
+                  {formatHexPreview(selectedFatFile.data, 96)}
+                </pre>
+              )}
+            </div>
+
+            <div className="text-[8px] text-slate-400 border-t border-slate-800 pt-1 flex justify-between shrink-0">
+              <span>CTRNAND FAT16 Vol &quot;{ui.fat16Listing?.volumeLabel ?? 'CTR'}&quot;</span>
+              <span>
+                {ui.fat16Listing
+                  ? `${ui.fat16Listing.usedClusters}/${ui.fat16Listing.totalClusters} clusters`
+                  : 'Mounted'}
+              </span>
+            </div>
+          </div>
+        );
+      }
+
       const id = config.identity;
       return (
         <div className="w-full h-full bg-slate-950 text-slate-100 p-3 flex flex-col justify-between select-none font-mono text-[9px]">
@@ -489,6 +876,7 @@ export const SystemSettingsApplet: React.FC<SystemSettingsProps> = ({
     );
   }
 
+  // ==================== BOTTOM SCREEN ====================
   const selectedPkg =
     ctrNand.packages.find((p) => p.titleId === ui.selectedTitleId) ?? ctrNand.packages[0];
   const selectedIsStaged = selectedPkg
@@ -498,7 +886,17 @@ export const SystemSettingsApplet: React.FC<SystemSettingsProps> = ({
     ? ctrNand.dbs.ticketDb.some((tk) => tk.titleId === selectedPkg.titleId)
     : false;
   const selectedTicketRemovable =
-    selectedPkg?.mediaType === 'GAMECARD' || selectedPkg?.titleIdHigh === '00040000' || selectedPkg?.titleIdHigh === '0004000E';
+    selectedPkg?.mediaType === 'GAMECARD' ||
+    selectedPkg?.titleIdHigh === '00040000' ||
+    selectedPkg?.titleIdHigh === '0004000E';
+
+  const filteredFatFiles = (ui.fat16Listing?.files ?? []).filter(
+    (f) => ui.dirFilter === 'all' || f.path.startsWith(ui.dirFilter)
+  );
+  const selectedNcch = decodedNcchInfo.ncch;
+  const ncchEditableKeys: string[] = [];
+  if (selectedNcch?.exefs) ncchEditableKeys.push('exefs');
+  if (selectedNcch?.romfs) ncchEditableKeys.push(...Object.keys(selectedNcch.romfs));
 
   return (
     <div className="w-full h-full bg-slate-50 text-slate-900 p-2 flex flex-col justify-between select-none">
@@ -527,7 +925,12 @@ export const SystemSettingsApplet: React.FC<SystemSettingsProps> = ({
           <span>Titles ({ctrNand.packages.length})</span>
         </button>
         <button
-          onClick={() => updateSettingsUi({ tab: 'nand_fs' })}
+          onClick={() => {
+            updateSettingsUi({ tab: 'nand_fs' });
+            if (sharedSettingsUi.nandSubTab === 'explorer') {
+              void refreshFat16Listing();
+            }
+          }}
           className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-semibold cursor-pointer ${
             ui.tab === 'nand_fs'
               ? 'bg-sky-600 text-white'
@@ -760,26 +1163,242 @@ export const SystemSettingsApplet: React.FC<SystemSettingsProps> = ({
           )}
         </div>
       ) : (
-        <div className="flex-1 overflow-y-auto thin-scroll space-y-1 py-1 pr-0.5 font-mono text-[9px]">
-          {NAND_PARTITIONS.map((p) => (
-            <div
-              key={p.id}
-              className="bg-white border border-slate-200 rounded px-2 py-1 flex items-center justify-between gap-2"
-            >
-              <div className="min-w-0">
-                <div className="font-bold text-slate-800 truncate">
-                  {p.logicalPartition}{' '}
-                  <span className="text-slate-500 font-normal">({p.filesystem})</span>
-                </div>
-                <div className="text-[8px] text-slate-500 truncate">
-                  HW: {p.realOffsetHex} ({p.realSizeHex}) · Key {p.keyslotHex}
-                </div>
-              </div>
-              <span className="text-[8.5px] text-sky-700 font-semibold shrink-0">
-                {(p.endChunk - p.startChunk + 1) * 16} KB
-              </span>
+        <div className="flex flex-col flex-1 min-h-0 py-1 gap-1.5 font-mono text-[9px]">
+          {/* NAND FS Sub-mode Header */}
+          <div className="flex items-center justify-between gap-1 shrink-0">
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => {
+                  updateSettingsUi({ nandSubTab: 'explorer' });
+                  void refreshFat16Listing();
+                }}
+                className={`px-2 py-0.5 rounded text-[9px] font-semibold border cursor-pointer ${
+                  ui.nandSubTab === 'explorer'
+                    ? 'bg-slate-800 text-white border-slate-800'
+                    : 'bg-white text-slate-700 border-slate-300'
+                }`}
+              >
+                FAT16 Explorer
+              </button>
+              <button
+                onClick={() => updateSettingsUi({ nandSubTab: 'partitions' })}
+                className={`px-2 py-0.5 rounded text-[9px] font-semibold border cursor-pointer ${
+                  ui.nandSubTab === 'partitions'
+                    ? 'bg-slate-800 text-white border-slate-800'
+                    : 'bg-white text-slate-700 border-slate-300'
+                }`}
+              >
+                Partitions
+              </button>
             </div>
-          ))}
+
+            {ui.nandSubTab === 'explorer' && (
+              <div className="flex items-center gap-1">
+                {ui.fat16Listing && (
+                  <span className="text-[8px] text-slate-500">
+                    {ui.fat16Listing.usedClusters}/{ui.fat16Listing.totalClusters} clus
+                  </span>
+                )}
+                <button
+                  onClick={() => void refreshFat16Listing(ui.selectedPath)}
+                  title="Remount & refresh FAT16 listing"
+                  className="p-0.5 rounded bg-white border border-slate-300 hover:bg-slate-100 text-slate-600 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {ui.nandSubTab === 'partitions' ? (
+            <div className="flex-1 overflow-y-auto thin-scroll space-y-1 pr-0.5">
+              {NAND_PARTITIONS.map((p) => (
+                <div
+                  key={p.id}
+                  className="bg-white border border-slate-200 rounded px-2 py-1 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-800 truncate">
+                      {p.logicalPartition}{' '}
+                      <span className="text-slate-500 font-normal">({p.filesystem})</span>
+                    </div>
+                    <div className="text-[8px] text-slate-500 truncate">
+                      HW: {p.realOffsetHex} ({p.realSizeHex}) · Key {p.keyslotHex}
+                    </div>
+                  </div>
+                  <span className="text-[8.5px] text-sky-700 font-semibold shrink-0">
+                    {(p.endChunk - p.startChunk + 1) * 16} KB
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : selectedFatFile ? (
+            /* Selected File / NCCH Inspector & Editor */
+            <div className="flex-1 min-h-0 flex flex-col gap-1">
+              <div className="flex items-center justify-between gap-1 bg-white border border-slate-200 rounded px-1.5 py-1 shrink-0">
+                <button
+                  onClick={() =>
+                    updateSettingsUi({
+                      selectedPath: null,
+                      editDraft: '',
+                      explorerStatus: null,
+                    })
+                  }
+                  className="px-1.5 py-0.5 rounded bg-slate-200 hover:bg-slate-300 text-slate-800 text-[8.5px] font-bold cursor-pointer shrink-0"
+                >
+                  ← Files
+                </button>
+                <span className="text-[8.5px] font-bold text-slate-700 truncate">
+                  {selectedFatFile.path}
+                </span>
+                <button
+                  onClick={() => void handleDeleteFatFile()}
+                  disabled={saving}
+                  title="Delete file from CTRNAND FAT16"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-[8px] font-semibold cursor-pointer shrink-0"
+                >
+                  <Trash2 className="w-2.5 h-2.5" />
+                  <span>Del</span>
+                </button>
+              </div>
+
+              {selectedNcch && ncchEditableKeys.length > 0 && (
+                <div className="flex items-center gap-1 overflow-x-auto thin-scroll pb-0.5 shrink-0">
+                  {ncchEditableKeys.map((key) => (
+                    <button
+                      key={key}
+                      onClick={() => handleSelectNcchSection(key)}
+                      className={`px-1.5 py-0.5 rounded text-[8px] font-semibold border cursor-pointer shrink-0 ${
+                        ui.selectedNcchSection === key
+                          ? 'bg-sky-600 text-white border-sky-600'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      {key === 'exefs' ? 'ExeFS:.code' : `RomFS:${key}`}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {(selectedNcch && ncchEditableKeys.includes(ui.selectedNcchSection)) ||
+              selectedFatFile.path.endsWith('.json') ? (
+                <>
+                  <textarea
+                    value={ui.editDraft}
+                    onChange={(e) => updateSettingsUi({ editDraft: e.target.value })}
+                    spellCheck={false}
+                    className="flex-1 min-h-0 w-full p-1.5 rounded bg-slate-900 border border-slate-700 text-[8.5px] leading-snug text-emerald-300 outline-none focus:border-sky-500 resize-none"
+                  />
+                  <div className="flex items-center justify-between gap-2 shrink-0">
+                    <span
+                      className={`text-[8px] truncate ${
+                        ui.explorerStatus
+                          ? ui.explorerStatus.ok
+                            ? 'text-emerald-700 font-semibold'
+                            : 'text-rose-600 font-semibold'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      {ui.explorerStatus?.text ??
+                        (selectedNcch
+                          ? 'Edit ExeFS/RomFS & Flash back to NCCH'
+                          : 'Edit JSON & Save directly to FAT16')}
+                    </span>
+                    <button
+                      onClick={() => void handleFlashFileToNand()}
+                      disabled={saving}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[8.5px] font-bold cursor-pointer shrink-0"
+                    >
+                      <Save className="w-2.5 h-2.5" />
+                      <span>{selectedNcch ? 'Flash NCCH' : 'Save File'}</span>
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="flex-1 bg-white border border-slate-200 rounded p-2 flex flex-col justify-between text-[8.5px] text-slate-600">
+                  <div>
+                    <div className="font-bold text-slate-800 flex items-center gap-1 mb-1">
+                      <FileCode2 className="w-3.5 h-3.5 text-sky-600" />
+                      <span>Binary / System File ({selectedFatFile.size} bytes)</span>
+                    </div>
+                    <p className="text-[8px] text-slate-500">
+                      Binary container (.db / .tmd / .3dsx / .sed) is inspected on the Top Screen.
+                      Deleting critical OS files tests real NAND fault handling.
+                    </p>
+                  </div>
+                  {ui.explorerStatus && (
+                    <div
+                      className={`text-[8px] font-semibold ${
+                        ui.explorerStatus.ok ? 'text-emerald-700' : 'text-rose-600'
+                      }`}
+                    >
+                      {ui.explorerStatus.text}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            /* Directory Filter + FAT16 File List */
+            <div className="flex-1 min-h-0 flex flex-col gap-1">
+              <div className="flex items-center gap-1 shrink-0">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: '/title', label: '/title' },
+                    { id: '/dbs', label: '/dbs' },
+                    { id: '/rw', label: '/rw' },
+                    { id: '/data', label: '/data' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    onClick={() => updateSettingsUi({ dirFilter: f.id })}
+                    className={`px-1.5 py-0.5 rounded text-[8px] font-semibold border cursor-pointer ${
+                      ui.dirFilter === f.id
+                        ? 'bg-sky-600 text-white border-sky-600'
+                        : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+                {ui.explorerStatus && (
+                  <span
+                    className={`ml-auto text-[8px] truncate ${
+                      ui.explorerStatus.ok ? 'text-emerald-700' : 'text-rose-600'
+                    }`}
+                  >
+                    {ui.explorerStatus.text}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex-1 overflow-y-auto thin-scroll space-y-0.5 pr-0.5">
+                {filteredFatFiles.map((file) => (
+                  <button
+                    key={file.path}
+                    onClick={() => handleSelectFatFile(file)}
+                    className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded bg-white hover:bg-sky-50 border border-slate-200 text-left cursor-pointer"
+                  >
+                    <span className="truncate text-[8.5px] text-slate-800 font-medium">
+                      {file.path}
+                    </span>
+                    <span className="text-[8px] text-slate-500 shrink-0">
+                      {file.size >= 1024
+                        ? `${(file.size / 1024).toFixed(1)}K`
+                        : `${file.size}B`}
+                    </span>
+                  </button>
+                ))}
+                {filteredFatFiles.length === 0 && (
+                  <div className="text-center text-slate-400 py-4 text-[9px]">
+                    {ui.fat16Listing ? 'No files matching filter.' : 'Mounting CTRNAND FAT16...'}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

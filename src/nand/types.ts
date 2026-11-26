@@ -193,7 +193,8 @@ export type AppletId =
   | 'sound-studio'
   | 'game-notes'
   | 'browser'
-  | 'camera-ar';
+  | 'camera-ar'
+  | 'homebrew-launcher';
 
 export type TitleCategoryHigh =
   | '00040000' // Standard / Retail / eShop Title
@@ -314,6 +315,14 @@ export interface CtrNandArchiveData {
   sharedFontHash: string;
   titles: SystemTitleEntry[];
   packages: TitlePackage[];
+  homebrewCode?: Record<string, string>; // Base64 .3dsx binaries stored at /title/<High>/<Low>/content/code.3dsx
+  titleContent?: Record<
+    string,
+    {
+      exefs?: { entryPoint: string; language: 'libctr-js'; code: string };
+      romfs?: Record<string, string>;
+    }
+  >;
   dbs: {
     titleDb: TitleDatabaseEntry[];
     importDb: TitleDatabaseEntry[];
@@ -352,6 +361,7 @@ export interface HomeFolder {
 
 export type HomeSlotItem =
   | { type: 'app'; appletId: AppletId }
+  | { type: 'homebrew'; titleId: string }
   | { type: 'folder'; folderId: string }
   | { type: 'empty' };
 
@@ -367,7 +377,7 @@ export interface GameNoteRecord {
 }
 
 export interface ActivityRecord {
-  appletId: AppletId;
+  appletId: string;
   launchCount: number;
   totalSeconds: number;
   lastPlayed: string;
@@ -392,6 +402,7 @@ export interface UserSaveData {
   miis: MiiProfile[];
   synthPattern: number[]; // 8-step note indices
   cartridgeHighScore: number;
+  homebrewSaves?: Record<string, string>; // JSON save blobs persisted at /data/<ID0>/savedata/<TID>.json
   sysdataArchives?: string[];
   extdataArchives?: string[];
 }
